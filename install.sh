@@ -109,7 +109,7 @@ version=$(cat "$src/VERSION")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 app="$base/app-$version-$bundle"
 finish_install() {
-  if [[ -t 0 && $# == 0 && ! -e /etc/argosbx-hy2/he.json ]]; then
+  if [[ -t 0 && $# == 0 ]]; then
     /usr/local/bin/argosbx he offer || printf '%s\n' 'IPv6 设置未完成，稍后可以输入 aaa 继续。'
   fi
   printf '%s\n' '安装完成，请导入以下私人订阅。'

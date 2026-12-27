@@ -2,6 +2,8 @@ import base64
 import contextlib
 import io
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,6 +32,26 @@ iface he-ipv6 inet6 v4tunnel
         ttl 255
         gateway 2606:4700:10::1"""
 
+PAGE = """Account Menu
+Main Page
+Tunnel Details
+
+IPv6 Tunnel   Example Configurations   Advanced
+Tunnel ID: 12345   Delete Tunnel
+Description:
+
+""" + DETAILS + """
+Routed /48:   Assign /48
+DNS Resolvers
+Anycast IPv6 Caching Nameserver: 2606:4700:12::2
+Anycast IPv4 Caching Nameserver: 1.1.1.1
+DNS over HTTPS / DNS over TLS: resolver.example
+
+rDNS Delegations   Edit
+rDNS Delegated NS1:
+rDNS Delegated NS5: footer-must-not-leak
+"""
+
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -51,12 +73,112 @@ class ReleaseTests(unittest.TestCase):
         for block, expected in [(DEBIAN, fixed), (DEBIAN.replace("        ", "\t"), fixed),
                                 ("\033[200~" + DEBIAN + "\n\033[201~", fixed),
                                 ("\033[200~" + DEBIAN + "\033[201~", fixed), (DETAILS, self.cfg)]:
-            lines = block.splitlines()
-            with patch("builtins.input", side_effect=lines) as get, contextlib.redirect_stdout(io.StringIO()):
+            with patch("sys.stdin", io.StringIO(block)), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(tunnel.prompt(), expected)
-                self.assertEqual(get.call_count, len(lines))
         self.assertEqual(model.exports({**self.node, "he": fixed}), model.exports({**self.node, "he": self.cfg}))
         self.assertEqual([p[0] for p in tunnel.policy(fixed, 1000)], [17639, 17641])
+
+    def test_he_entire_page_formats_and_footer(self):
+        for page in (PAGE, " ".join(PAGE.split()), PAGE.replace(": ", ":\t").replace("\n", "\r\n"),
+                     PAGE.replace(": ", ":\n\n"), PAGE.replace(" ", "\xa0").replace("::2", ":\u200b:2"),
+                     PAGE.replace("Assign /48", "2606:4700:ab::/48"),
+                     PAGE.replace("Routed /64:", "Routed /64：").replace("::/64", ":0:0:0:0:0/64")):
+            stream, output = io.StringIO(page), io.StringIO()
+            with patch("sys.stdin", stream), contextlib.redirect_stdout(output):
+                self.assertEqual(tunnel.prompt(), self.cfg)
+                self.assertEqual(stream.read(), "")
+            self.assertNotIn("footer-must-not-leak", output.getvalue())
+            self.assertNotIn(self.cfg["client4"], output.getvalue())
+        for bad in (PAGE + PAGE, PAGE.replace("Routed /64:", "Other prefix:"),
+                    PAGE.replace("Routed /64:", "Routed /64: invalid\nRouted /64:"),
+                    PAGE.replace(":11::", ":10::"), PAGE.replace("::/64", "::/48")):
+            with self.assertRaises(ValueError):
+                tunnel.parse(bad)
+
+    @unittest.skipUnless(os.name == "posix", "Linux terminal")
+    def test_he_terminal_paste_reads_all_and_restores_tty(self):
+        import pty
+        import select
+        import subprocess
+        import termios
+        for bracketed in (True, False):
+            master, slave = pty.openpty()
+            before = termios.tcgetattr(slave)
+            try:
+                script = ("from argosbx.tunnel import prompt; r=prompt(); "
+                          "print('OK' if r and 'prefix' in r else 'BAD',flush=True); "
+                          "print('READ=' + input(), flush=True)")
+                with subprocess.Popen([sys.executable, "-B", "-c", script], stdin=slave, stdout=slave,
+                                      stderr=slave) as proc:
+                    def until(marker):
+                        data = b""
+                        while marker not in data:
+                            self.assertTrue(select.select([master], [], [], 5)[0], data)
+                            data += os.read(master, 4096)
+                        return data
+                    try:
+                        until(b"\x1b[?2004h")
+                        parts = PAGE.replace("\n", "\r").encode().split(b"Routed /48:")
+                        os.write(master, (b"\x1b[200~" if bracketed else b"") + parts[0])
+                        os.write(master, b"Routed /48:" + parts[1] + (b"\x1b[201~" if bracketed else b"\r"))
+                        result = until(b"OK")
+                        self.assertNotIn(b"footer-must-not-leak", result)
+                        self.assertNotIn(self.cfg["client4"].encode(), result)
+                        self.assertEqual(termios.tcgetattr(slave), before)
+                        os.write(master, b"NEXT\r")
+                        self.assertEqual(proc.wait(timeout=5), 0)
+                        until(b"READ=NEXT")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_he_paste_upgrade_without_reinstall_and_no_duplicate_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            stage = Path(tmp)
+            fixed = tunnel.parse(DEBIAN)
+            (stage / "node.json").write_text(json.dumps({"he": fixed}))
+            state = {"owner": "known", "uid": 50, "config": fixed}
+            path = stage / "he.json"
+            path.write_text(json.dumps(state))
+            args = SimpleNamespace(owner="known", mode="offer", details=tunnel.parse(PAGE))
+            with patch.object(manager, "ETC", stage), patch.object(manager, "current", return_value=stage), \
+                    patch.object(manager, "verify_firewall"), patch.object(manager, "maintain_he") as check, \
+                    patch.object(manager, "save", side_effect=lambda p, obj: p.write_text(json.dumps(obj))), \
+                    patch.object(manager, "run", return_value=SimpleNamespace(stdout="[]")), \
+                    patch.object(manager, "activate") as activate:
+                other = {**args.details, "client4": "1.1.1.1"}
+                with self.assertRaises(manager.Error):
+                    manager.configure_he(SimpleNamespace(owner="known", mode="setup", details=other))
+                self.assertEqual(json.loads(path.read_text()), state)
+                manager.configure_he(args)
+                self.assertEqual(tunnel.routing_config(json.loads(path.read_text())), self.cfg)
+                check.assert_called_once_with(stage, force=True, rotate=True)
+                check.reset_mock()
+                args.mode = "setup"
+                manager.configure_he(args)
+                check.assert_called_once_with(stage, force=True)
+                activate.assert_not_called()
+
+    def test_install_offer_prompts_for_fixed_only_and_skip_preserves_state(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(manager, "root_platform", return_value="amd64"), \
+                patch.object(manager, "ETC", Path(tmp)), patch.object(manager, "lock") as lock, \
+                patch.object(tunnel, "prompt", return_value=None) as prompt, \
+                patch.object(sys.stdin, "isatty", return_value=True):
+            path = Path(tmp) / "he.json"
+            fixed = {"owner": "known", "config": tunnel.parse(DEBIAN)}
+            for state, count in ((None, 1), (fixed, 1), ({**fixed, "routed": self.cfg["prefix"]}, 0),
+                                 ({"owner": "known", "config": self.cfg}, 0)):
+                if state:
+                    path.write_text(json.dumps(state))
+                prompt.reset_mock()
+                self.assertEqual(manager.main(["he", "offer"]), 0)
+                self.assertEqual(prompt.call_count, count)
+                self.assertEqual(manager.read_json(path), state)
+                lock.assert_not_called()
 
     def test_debian_rejects_extra_commands_malformed_or_duplicate_stanzas(self):
         for bad in (DEBIAN + "\npost-up echo unsafe", DEBIAN + "\n" + DEBIAN,
@@ -200,7 +322,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_cancelled_setup_never_touches_server(self):
         with patch.object(manager, "root_platform", return_value="amd64"), patch.object(manager, "lock") as lock, \
-                patch("builtins.input", side_effect=[""]), contextlib.redirect_stdout(io.StringIO()):
+                patch("sys.stdin", io.StringIO("\n")), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(manager.main(["he", "setup"]), 0)
             lock.assert_not_called()
 

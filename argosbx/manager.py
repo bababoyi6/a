@@ -1636,19 +1636,35 @@ def release_he(state):
 
 
 def configure_he(args):
-    import pwd
     path = ETC / "he.json"
     old = current()
     node = read_json(old / "node.json")
     state = read_json(path)
-    if args.mode == "rotate":
+    if args.mode == "rotate" or (args.mode in ("setup", "offer") and (node.get("he") or state)):
         if not state or not node.get("he") or state["config"] != node["he"]:
-            raise Error("请先在 IPv6 管理中配置 HE")
-        if "prefix" not in tunnel.routing_config(state):
-            if not getattr(args, "prefix", None) or args.owner != state["owner"]:
-                raise Error("请在 IPv6 管理中启用每日轮换。")
+            raise Error("请先在 IPv6 管理中检查 HE 隧道。")
+        details = getattr(args, "details", None)
+        active = tunnel.routing_config(state)
+        if details:
+            if getattr(args, "owner", None) != state["owner"]:
+                raise Error("粘贴期间隧道已变化，请重新打开 IPv6 管理。")
+            if set(details) != {"prefix"} and any(
+                    ipaddress.ip_address(details[k]) != ipaddress.ip_address(active[k])
+                    for k in ("server4", "client4", "server6", "client6")):
+                raise Error("粘贴的页面与已配置隧道不一致，已保留原配置。")
+            if "prefix" not in details:
+                raise Error("已有固定入口。请粘贴含 Routed /64 的 IPv6 Tunnel 全页。")
+            if "prefix" in active:
+                if ipaddress.IPv6Network(details["prefix"]) != ipaddress.IPv6Network(active["prefix"]):
+                    raise Error("Routed /64 与已有配置不一致，未改动。")
+                maintain_he(old, force=True)
+                print("此隧道已启用每日轮换，无需重复配置。")
+                return
+        if "prefix" not in active:
+            if not details:
+                raise Error("请在 IPv6 管理中粘贴 HE 的 IPv6 Tunnel 全页。")
             verify_firewall()
-            tunnel.add_prefix(run, state, args.prefix)
+            tunnel.add_prefix(run, state, details["prefix"])
             save(path, state)
         maintain_he(old, force=True, rotate=True)
         print("已验证并更换 IPv6 出口，每天北京时间 04:00 后自动轮换。订阅地址不变。")
@@ -1663,12 +1679,13 @@ def configure_he(args):
         release_he(state)
         print("已关闭 HE，IPv4 代理已保留。请刷新原订阅。")
         return
-    if node.get("he") or state:
-        raise Error("已登记 HE，请先检查并修复。更换隧道前请在 IPv6 管理中关闭旧隧道")
+    if getattr(args, "owner", None):
+        raise Error("粘贴期间隧道已变化，请重新打开 IPv6 管理。")
     cfg = args.details
     verify_server_address(cfg["client4"])
     verify_firewall()
     tunnel.preflight(run, cfg)
+    import pwd
     state = {"config": cfg, "owner": "aaa-" + secrets.token_hex(12),
              "uid": pwd.getpwnam("argosbx-hy2").pw_uid}
     save(path, state)
@@ -1818,18 +1835,15 @@ def main(argv=None):
             from .console import menu
             menu()
             return 0
-        if args.command == "he" and args.mode in ("setup", "offer"):
-            if args.mode == "offer" and (not sys.stdin.isatty() or read_json(current() / "node.json").get("he")):
-                return 0
-            args.details = tunnel.prompt()
-            if not args.details:
-                return 0
-        if args.command == "he" and args.mode == "rotate":
+        if args.command == "he" and args.mode != "off":
             state = read_json(ETC / "he.json")
-            if state and "prefix" not in tunnel.routing_config(state):
-                args.owner = state["owner"]
-                args.prefix = input("粘贴同一条隧道的 Routed /64 地址启用每日轮换，回车取消 > ").strip()
-                if not args.prefix:
+            rotating = state and "prefix" in tunnel.routing_config(state)
+            if args.mode == "offer" and (not sys.stdin.isatty() or rotating):
+                return 0
+            if args.mode != "rotate" or (state and not rotating):
+                args.owner = state["owner"] if state else None
+                args.details = tunnel.prompt(allow_prefix=args.mode == "rotate")
+                if not args.details:
                     return 0
         if args.command == "netdiag":
             print(json.dumps(network.diagnostics(run, args.seconds), ensure_ascii=False, indent=2))

@@ -38,7 +38,7 @@ def ipv6():
     path = Path("/etc/argosbx-hy2/he.json")
     state = json.loads(path.read_text()) if path.exists() else {}
     fixed = bool(state) and "prefix" not in state["config"] and "routed" not in state
-    choice = draw("IPv6 管理", ("配置 HE 隧道", "启用每日轮换" if fixed else "立即更换出口", "关闭 HE 隧道"), "返回")
+    choice = draw("IPv6 管理", ("粘贴 HE 整页配置", "启用每日轮换" if fixed else "立即更换出口", "关闭 HE 隧道"), "返回")
     if choice == "1":
         call("he", "setup")
     elif choice == "2" and (fixed or ask("网站可能要求重新登录。", "更换")):

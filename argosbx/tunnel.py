@@ -10,6 +10,7 @@ import time
 
 DEV = "aaa-he"
 TABLE = "17641"
+MAX_PASTE = 65536
 LABELS = {"server4": r"Server IPv4(?: Address)?", "client4": r"Client IPv4(?: Address)?",
           "server6": r"Server IPv6(?: Address)?", "client6": r"Client IPv6(?: Address)?",
           "prefix": r"Routed\s*/64(?:\s+Prefix)?"}
@@ -59,60 +60,91 @@ def parse_debian(text):
 
 
 def parse(text):
-    if re.search(r"(?m)^[ \t]*(?:auto|iface)\s", text):
+    if len(text) > MAX_PASTE:
+        raise ValueError("粘贴内容过长，请只复制一个 IPv6 Tunnel 页面。")
+    text = text.translate(dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u2060")))
+    if re.match(r"\s*(?:auto|iface)\s", text):
         return parse_debian(text)
+    # Browsers serialize the table as tabs, separate lines, or one long line.
+    # Extract by label only. Never infer a delegated subnet from an endpoint.
+    text = " ".join(text.replace("：", ":").split())
+    if len(re.findall(r"(?i)\bTunnel ID\s*:", text)) > 1:
+        raise ValueError("一次只粘贴一个隧道的 IPv6 Tunnel 页面。")
     values = {}
     for key, label in LABELS.items():
-        matches = re.findall(r"(?im)^[ \t]*" + label + r"(?:\s*:\s*|\s+)([0-9a-f.:/]+)(?=\s|$)", text)
+        matches = list(re.finditer(r"(?i)\b" + label + r"(?=[: ]|$)", text))
         if len(matches) != 1:
-            raise ValueError("请只粘贴一条隧道，检查 " + label.split("(")[0].replace(r"\s*", " ") + " 字段")
-        value = matches[0]
+            raise ValueError("没有找到唯一的 " + label.split("(")[0].replace(r"\s*", " ")
+                             + "，请复制同一条隧道的 IPv6 Tunnel 全页。")
+        value_match = re.match(r"(?: *: *| +)([0-9a-fA-F.:/]+)(?= |$)", text[matches[0].end():])
+        if not value_match:
+            raise ValueError("HE 地址不完整，请重新复制 IPv6 Tunnel 全页。")
+        value = value_match[1]
         if key in ("server6", "client6"):
             value = value.removesuffix("/64")
         values[key] = value
-    return validate(values)
+    validate(values)
+    for key in ("server6", "client6"):
+        values[key] = str(ipaddress.IPv6Address(values[key]))
+    values["prefix"] = str(ipaddress.IPv6Network(values["prefix"]))
+    return values
+
+
+def _read_terminal():
+    # Read even the page footer. Stopping at Routed /64 would leave the rest
+    # of a non-bracketed paste queued for the next menu or the caller's shell.
+    import os
+    import select
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    data = bytearray()
+    overflow = False
+    tail = b""
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        print("\033[?2004h", end="", flush=True)
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk or chunk == b"\x04":
+                break
+            if len(data) + len(chunk) > MAX_PASTE:
+                overflow = True
+            elif not overflow:
+                data.extend(chunk)
+            tail = (tail + chunk)[-16:]
+            if b"\033[201~" in tail:
+                break
+            if data.startswith(b"\033[200~"):
+                continue
+            # Older SSH terminals do not send bracketed paste delimiters.
+            if tail.endswith((b"\r", b"\n")) and not select.select([fd], [], [], 0.6)[0]:
+                break
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, previous)
+        print("\033[?2004l", flush=True)
+    if overflow:
+        raise ValueError("粘贴内容过长，请只复制一个 IPv6 Tunnel 页面。")
+    return data.decode("utf-8", errors="replace")
 
 
 def read_block():
-    # Bracketed paste keeps the whole clipboard together, even with blank lines.
-    tty = sys.stdin.isatty() and sys.stdout.isatty()
-    if tty:
-        print("\033[?2004h", end="", flush=True)
-    lines = []
-    bracketed = False
-    try:
-        while True:
-            try:
-                line = input().strip()
-            except EOFError:
-                break
-            if not lines and line.startswith("\033[200~"):
-                bracketed = True
-                line = line.removeprefix("\033[200~")
-            end = bracketed and line.endswith("\033[201~")
-            if end:
-                line = line.removesuffix("\033[201~")
-            if not bracketed and (not line or line == "0"):
-                break
-            if len(lines) >= 100 or len(line) > 1024:
-                raise ValueError("内容太长，请只粘贴一个 HE 示例框。")
-            lines.append(line)
-            if end or (not bracketed and re.match(r"(?i)^(gateway\s+|Routed\s*/64\b.*[0-9a-f:]+/64\b)", line)):
-                break
-    finally:
-        if tty:
-            print("\033[?2004l", end="", flush=True)
-    return "\n".join(lines).strip()
+    text = _read_terminal() if sys.stdin.isatty() else sys.stdin.read(MAX_PASTE + 1)
+    return text.strip().removeprefix("\033[200~").removesuffix("\033[201~").strip()
 
 
-def prompt():
+def prompt(allow_prefix=False):
     print("\n免费 IPv6 · 直接回车跳过")
-    print("HE → Example Configurations → Debian/Ubuntu，复制框内整段，粘贴后回车即可。")
+    print("在 HE 的 IPv6 Tunnel 页全选复制，整页粘贴后回车，自动启用每日出口轮换。")
+    print("粘贴内容不回显。")
     text = read_block()
     if not text:
         return None
+    if allow_prefix and re.fullmatch(r"[0-9a-fA-F:]+/64", text):
+        return {"prefix": text}
     result = parse(text)
-    print("已识别 HE 隧道，正在测试 IPv6…")
+    print("已识别 Routed /64，正在验证…" if "prefix" in result else "已识别固定 IPv6，正在验证…")
     return result
 
 
