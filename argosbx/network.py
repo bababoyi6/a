@@ -16,6 +16,7 @@ TCP_FASTOPEN = "net.ipv4.tcp_fastopen"
 TCP_KEYS = (TCP_WMEM, TCP_MTU, TCP_FASTOPEN)
 TCP_WMEM_MIN = 16 * 1024**2
 TRAFFIC_COUNTERS = ("TcpOutSegs", "TcpRetransSegs", "TcpExtTCPTimeouts",
+                    "TcpExtTCPFastOpenPassive", "TcpExtTCPFastOpenPassiveFail",
                     "UdpInDatagrams", "UdpInErrors", "UdpRcvbufErrors", "UdpSndbufErrors")
 
 

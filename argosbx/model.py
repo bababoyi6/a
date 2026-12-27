@@ -9,12 +9,11 @@ from urllib.parse import quote
 
 ROOT = "/etc/argosbx-hy2/current"
 VLESS = "VLESS"
-VLESS_FAST_OPEN = "VLESS Fast Open"
 VLESS_UDP = "VLESS over UDP"
 VLESS_HIGH_LOSS = "VLESS High Loss"
 HY2_RATE = "Hysteria2 Rate"
 HYSTERIA2 = "Hysteria2"
-AUTO = "AUTO"
+AUTO = "自动选择"
 # Explicitly includes multicast, CGNAT, documentation, mapped IPv4 and metadata.
 BLOCKED = [
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
@@ -55,6 +54,9 @@ def validate_node(node):
         raise ValueError("元数据域名必须使用规范形式")
     if "endpoint_ip" in node and endpoint_ipv4(node["endpoint_ip"]) != node["endpoint_ip"]:
         raise ValueError("节点 IPv4 必须使用规范形式")
+    if "he" in node:
+        from . import tunnel
+        tunnel.validate(node["he"])
     if "vless_udp_rate" in node:
         rate = node["vless_udp_rate"]
         if "endpoint_ip" not in node:
@@ -125,15 +127,28 @@ def uri(node):
             f'?sni={node["domain"]}&insecure=0{obfs}#{HYSTERIA2}')
 
 
+def encrypted_dns():
+    # Literal bootstrap addresses prevent recursive resolution of the DoH providers.
+    return {"servers": [
+        {"type": "https", "tag": tag, "server": ip, "tls": {"enabled": True, "server_name": name}}
+        for tag, ip, name in (("primary", "1.1.1.1", "cloudflare-dns.com"),
+                              ("secondary", "8.8.8.8", "dns.google"))],
+            "rules": [{"action": "evaluate", "server": "primary", "timeout": "2s"},
+                      {"match_response": True, "response_rcode": "NOERROR", "action": "respond"},
+                      {"match_response": True, "response_rcode": "NXDOMAIN", "action": "respond"}],
+            "final": "secondary"}
+
+
 def server_config(node, root=ROOT):
     validate_node(node)
+    listen = "::" if node.get("he") else "0.0.0.0"
     rate = node.get("vless_udp_rate")
     bandwidth = ({"up_mbps": rate["down_mbps"], "down_mbps": rate["up_mbps"]} if rate
                  else {"ignore_client_bandwidth": True})
     return {
         "log": {"level": "error", "timestamp": True},
-        "dns": {"servers": [{"type": "local", "tag": "local"}]},
-        "inbounds": [{"type": "vless", "tag": "vless-in", "listen": "0.0.0.0", "listen_port": 443,
+        "dns": encrypted_dns(),
+        "inbounds": [{"type": "vless", "tag": "vless-in", "listen": listen, "listen_port": 443,
                       "tcp_fast_open": True,
                       "users": [{"name": "personal", "uuid": node["uuid"], "flow": "xtls-rprx-vision"}],
                       "tls": {"enabled": True, "server_name": "addons.mozilla.org",
@@ -141,7 +156,7 @@ def server_config(node, root=ROOT):
                                           "handshake": {"server": "addons.mozilla.org", "server_port": 443},
                                           "private_key": node["reality_private"],
                                           "short_id": [node["short_id"]]}}},
-                     {"type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
+                     {"type": "hysteria2", "tag": "hy2-in", "listen": listen,
                       "listen_port": 443, "users": [{"name": "personal", "password": node["password"]}],
                       **bandwidth, **obfuscation(node),
                       "tls": {"enabled": True, "server_name": node["domain"],
@@ -149,8 +164,8 @@ def server_config(node, root=ROOT):
                               "key_path": f"{root}/tls/key.pem"},
                       "masquerade": {"type": "file", "directory": "/var/lib/argosbx-hy2/public"}}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
-        "route": {"default_domain_resolver": {"server": "local", "strategy": "ipv4_only"},
-                  "rules": [{"action": "resolve", "strategy": "ipv4_only"},
+        "route": {"default_domain_resolver": {"server": "primary", "strategy": "prefer_ipv6"},
+                  "rules": [{"action": "resolve", "strategy": "prefer_ipv6"},
                             {"ip_is_private": True, "action": "reject"},
                             {"ip_cidr": BLOCKED, "action": "reject"}], "final": "direct"},
     }
@@ -170,17 +185,16 @@ def client_config(node):
     hy2 = {"type": "hysteria2", "tag": HYSTERIA2, "server": endpoint, "server_port": 443,
            "password": node["password"], **obfuscation(node),
            "tls": {"enabled": True, "server_name": node["domain"], "insecure": False}}
-    outbounds = [vless_outbound(node, endpoint, VLESS), hy2,
-                 {**vless_outbound(node, endpoint, VLESS_FAST_OPEN), "tcp_fast_open": True}]
+    outbounds = [vless_outbound(node, endpoint, VLESS), hy2]
     if rate := node.get("vless_udp_rate"):
         outbounds.extend([{**hy2, **rate, "tag": HY2_RATE},
                           {**vless_outbound(node, endpoint, VLESS_UDP), "detour": HY2_RATE}])
     return {
         "log": {"level": "warn"},
-        "dns": {"servers": [{"type": "local", "tag": "local"}]},
+        "dns": encrypted_dns(),
         "inbounds": [{"type": "mixed", "tag": "local-in", "listen": "127.0.0.1", "listen_port": 7890}],
         "outbounds": outbounds,
-        "route": {"default_domain_resolver": "local", "final": VLESS},
+        "route": {"default_domain_resolver": "primary", "final": VLESS},
     }
 
 
@@ -192,10 +206,12 @@ def clash_config(node):
     obfs = ('    obfs: salamander\n    obfs-password: ' + q(node["obfs_password"]) + '\n'
             if node.get("obfs") == "salamander" else '')
 
-    def vless_proxy(name, options=""):
+    def vless_proxy(name, options="", address=endpoint):
+        if not options:  # Only on a direct TCP transport, never on the HY2 detour.
+            options = "    tfo: true\n"
         return f'''  - name: "{name}"
     type: vless
-    server: {endpoint}
+    server: {address}
     port: 443
     uuid: {q(node["uuid"])}
     network: tcp
@@ -210,59 +226,83 @@ def clash_config(node):
     flow: xtls-rprx-vision
 '''
 
-    def hy2_proxy(name, options=""):
+    def hy2_proxy(name, options="", address=endpoint):
         return f'''  - name: "{name}"
     type: hysteria2
-    server: {endpoint}
+    server: {address}
     port: 443
     password: {q(node["password"])}
 {options}{obfs}    sni: {q(node["domain"])}
     skip-cert-verify: false
 '''
 
-    def fallback(name, primary, secondary):
+    def group(name, *members, compare=False, hidden=False):
+        strategy = "url-test\n    tolerance: 150" if compare else "fallback"
         return f'''  - name: {q(name)}
-    type: fallback
-    proxies: [{q(primary)}, {q(secondary)}]
+    type: {strategy}
+    hidden: {"true" if hidden else "false"}
+    proxies: {q(members)}
+    empty-fallback: REJECT
     url: https://www.gstatic.com/generate_204
     expected-status: 204
-    interval: 120
-    timeout: 5000
+    interval: 30
+    timeout: 4000
     max-failed-times: 2
     lazy: true
 '''
 
-    proxies = vless_proxy(VLESS) + hy2_proxy(HYSTERIA2) + vless_proxy(VLESS_FAST_OPEN, "    tfo: true\n")
-    choices = [AUTO, VLESS, VLESS_FAST_OPEN, HYSTERIA2]
-    groups = fallback(AUTO, VLESS, HYSTERIA2)
+    choices = [AUTO, VLESS, HYSTERIA2]
+    if node.get("he"):
+        # Keep the two user-facing protocol choices. Each can survive a dead IPv6 path.
+        v6 = q(node["he"]["client6"])
+        proxies = vless_proxy("VLESS 6", address=v6) + hy2_proxy("Hysteria2 6", address=v6)
+        proxies += vless_proxy("VLESS 4") + hy2_proxy("Hysteria2 4")
+        groups = (group("IPv6", "VLESS 6", "Hysteria2 6", compare=True, hidden=True)
+                  + group("IPv4", "VLESS 4", "Hysteria2 4", compare=True, hidden=True)
+                  + group(AUTO, "IPv6", "IPv4")
+                  + group(VLESS, "VLESS 6", "VLESS 4", hidden=True)
+                  + group(HYSTERIA2, "Hysteria2 6", "Hysteria2 4", hidden=True))
+    else:
+        proxies = vless_proxy(VLESS) + hy2_proxy(HYSTERIA2)
+        groups = group(AUTO, VLESS, HYSTERIA2, compare=True)
     if rate := node.get("vless_udp_rate"):
         proxies += hy2_proxy(HY2_RATE, f'    up: {rate["up_mbps"]}\n    down: {rate["down_mbps"]}\n')
         proxies += vless_proxy(VLESS_UDP, f"    dialer-proxy: {q(HY2_RATE)}\n")
-        choices.insert(1, VLESS_HIGH_LOSS)
-        groups += fallback(VLESS_HIGH_LOSS, VLESS_UDP, VLESS)
+        groups += group(VLESS_HIGH_LOSS, VLESS_UDP, VLESS, hidden=True)
     return f'''# ArgoSBX-HY2 — Mihomo; local mixed proxy at 127.0.0.1:7890
 mixed-port: 7890
 allow-lan: false
 bind-address: 127.0.0.1
 mode: rule
 log-level: warning
-ipv6: false
+ipv6: true
+tun:
+  enable: true
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: true
+  strict-route: true
+  dns-hijack: ["any:53", "tcp://any:53"]
 dns:
   enable: true
   listen: 127.0.0.1:1053
-  ipv6: false
-  enhanced-mode: redir-host
+  ipv6: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  fake-ip-range6: fdfe:dcba:9876::1/64
   respect-rules: true
-  default-nameserver: [223.5.5.5, 119.29.29.29]
-  proxy-server-nameserver: [https://dns.alidns.com/dns-query, https://doh.pub/dns-query]
-  nameserver: [https://1.1.1.1/dns-query, https://8.8.8.8/dns-query]
+  default-nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+  proxy-server-nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]
+  nameserver: ["https://1.1.1.1/dns-query#PROXY", "https://8.8.8.8/dns-query#PROXY"]
 proxies:
 {proxies}proxy-groups:
   - name: PROXY
     type: select
+    empty-fallback: REJECT
     proxies: {q(choices)}
 {groups}rules:
   - MATCH,PROXY
+  - MATCH,REJECT
 '''
 
 
@@ -278,8 +318,13 @@ def format_page(node):
 
 def exports(node):
     validate_node(node)
+    links = [vless_uri(node), uri(node)]
+    if node.get("he"):
+        for index, link in enumerate(links.copy()):
+            start, end = link.split("@", 1)
+            links.insert(index, f'{start}@[{node["he"]["client6"]}]:443?' + end.split("?", 1)[1] + "%20IPv6")
     return {"clash.yaml": clash_config(node),
-            "shadowrocket.txt": base64.b64encode((vless_uri(node) + "\n" + uri(node) + "\n").encode()).decode() + "\n",
+            "shadowrocket.txt": base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n",
             "singbox.json": json.dumps(client_config(node), ensure_ascii=False, indent=2) + "\n",
             "index.html": format_page(node)}
 

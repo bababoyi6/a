@@ -53,12 +53,12 @@ printf '%s\n' '安装 Debian 签名源中的必要工具；不会关闭现有防
 export DEBIAN_FRONTEND=noninteractive
 need_packages=false
 [[ -f "$base/.argosbx-owned" ]] || need_packages=true
-for tool in python3 curl openssl nft ss dig sysctl flock tc ip modprobe qrencode; do
+for tool in python3 curl openssl nft ss sysctl flock tc ip modprobe qrencode; do
   command -v "$tool" >/dev/null || need_packages=true
 done
 if [[ "$need_packages" == true ]]; then
   apt-get update -qq
-  apt-get install -y --no-install-recommends python3 ca-certificates curl openssl nftables iproute2 dnsutils procps util-linux kmod qrencode
+  apt-get install -y --no-install-recommends python3 ca-certificates curl openssl nftables iproute2 procps util-linux kmod qrencode
 else
   printf '%s\n' '复用已安装依赖，直接进入项目安装或管理。'
 fi
@@ -108,9 +108,18 @@ bundle=$(python3 -I -c 'import hashlib,pathlib,sys; p=pathlib.Path(sys.argv[1]);
 version=$(cat "$src/VERSION")
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 app="$base/app-$version-$bundle"
+finish_install() {
+  if [[ -t 0 && $# == 0 && ! -e /etc/argosbx-hy2/he.json ]]; then
+    /usr/local/bin/argosbx he offer || printf '%s\n' 'IPv6 设置未完成，稍后可以输入 aaa 继续。'
+  fi
+  printf '%s\n' '安装完成，请导入以下私人订阅。'
+  /usr/local/bin/argosbx subscription
+}
 if [[ ! -e "$base/app-transaction.json" && -L "$base/current" &&
       $(readlink -f -- "$base/current") == "$app" && -x /usr/local/bin/argosbx ]]; then
-  exec /usr/local/bin/argosbx install "$@"
+  AAA_SETUP=1 /usr/local/bin/argosbx install "$@"
+  finish_install "$@"
+  exit 0
 fi
 stage=$(mktemp -d "$base/.app-XXXXXXXX")
 trap '[[ -z ${stage:-} ]] || rm -rf -- "$stage"' EXIT
@@ -127,4 +136,5 @@ else
   install -m 644 "$app/bootstrap.py" "$base/.bootstrap-next"
   mv -T -- "$base/.bootstrap-next" "$bootstrap"
 fi
-exec python3 -I -B "$bootstrap" deploy "$app" "$@"
+AAA_SETUP=1 python3 -I -B "$bootstrap" deploy "$app" "$@"
+finish_install "$@"

@@ -21,7 +21,7 @@ import tempfile
 import time
 import uuid
 
-from . import maintenance, model, network, releases, system
+from . import maintenance, model, network, releases, system, tunnel
 
 ETC = Path("/etc/argosbx-hy2")
 DATA = Path("/var/lib/argosbx-hy2")
@@ -37,7 +37,7 @@ APT_MARKER = "// Managed by ArgoSBX-HY2\n"
 APT_KEYS = ("APT::Periodic::Unattended-Upgrade", "APT::Periodic::Update-Package-Lists",
             "APT::Periodic::Download-Upgradeable-Packages")
 RENEW_WINDOW = 30 * 86400
-GUARD_POLICY_VERSION = 2
+GUARD_POLICY_VERSION = 3
 
 
 class Error(RuntimeError):
@@ -258,13 +258,35 @@ def verify_server_address(address, server_ip=None):
         raise Error("域名未指向本机 IPv4；NAT VPS 可显式指定 --server-ip")
 
 
+def public_records(domain):
+    """Check both families through the same authenticated resolver, without OS DNS."""
+    domain = model.domain_name(domain)
+    for host, ip, path in (("cloudflare-dns.com", "1.1.1.1", "dns-query"), ("dns.google", "8.8.8.8", "resolve")):
+        answers = []
+        try:
+            for kind, code in (("A", 1), ("AAAA", 28)):
+                response = run(["curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "6",
+                                "--resolve", f"{host}:443:{ip}", "-H", "accept: application/dns-json",
+                                f"https://{host}/{path}?name={domain}&type={kind}"], timeout=8)
+                data = json.loads(response.stdout)
+                if data["Status"] or data.get("TC"):
+                    raise ValueError
+                records = data.get("Answer", [])
+                if any(r["type"] != code or r["name"].lower().rstrip(".") != domain for r in records):
+                    raise ValueError
+                answers.append([r["data"] for r in records])
+            return answers
+        except (Error, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+            continue
+    raise Error("无法通过加密 DNS 核对域名。请检查是否配置了直接 A 记录及 VPS 的 HTTPS 出站网络")
+
+
 def dns_preflight(node, token=None, server_ip=None):
     domain = node["domain"]
     if token is None:
-        answers = run(["dig", "+short", "@1.1.1.1", domain, "A"]).stdout.split()
-        v6 = run(["dig", "+short", "@1.1.1.1", domain, "AAAA"]).stdout.strip()
+        answers, v6 = public_records(domain)
         if len(answers) != 1 or v6:
-            raise Error("HTTP 验证需要唯一的公网 A 记录，首版暂不接受 AAAA / CNAME")
+            raise Error("请为订阅域名只设置一条公网 A 记录，移除 AAAA 或 CNAME")
         try:
             address = ipaddress.IPv4Address(answers[0])
         except ValueError:
@@ -304,9 +326,8 @@ def dns_preflight(node, token=None, server_ip=None):
     ip = a[0]["content"]
     if not ipaddress.ip_address(ip).is_global:
         raise Error("A 记录必须指向 VPS 的公网 IPv4")
-    answers = set(run(["dig", "+short", "@1.1.1.1", domain, "A"]).stdout.split())
-    v6 = run(["dig", "+short", "@1.1.1.1", domain, "AAAA"]).stdout.strip()
-    if answers != {ip} or v6:
+    answers, v6 = public_records(domain)
+    if answers != [ip] or v6:
         raise Error("公共 DNS 尚未与 Cloudflare 记录一致，等待传播后重试")
     verify_server_address(ip, server_ip)
     # VPS may sit behind NAT; do not guess its public IP through an unrelated service.
@@ -573,16 +594,13 @@ def resolver_privacy(remove=False):
         run(["systemctl", "restart", "systemd-resolved.service"])
 
 
-def guard_rules(uid, resolvers):
+def guard_rules(uid, resolvers=(), he=None):
     lines = ["table inet argosbx_hy2 {", "chain output {", "type filter hook output priority 0; policy accept;"]
     # Reply packets for incoming HY2 connections may legitimately target loopback
     # during self-test. New outbound proxy flows still pass the destination guard.
     lines.append(f"meta skuid {uid} ct direction reply accept")
-    # The system resolver may legitimately reside on loopback/private infrastructure.
-    for address in resolvers:
-        ip = ipaddress.ip_address(address)
-        family = "ip" if ip.version == 4 else "ip6"
-        lines.append(f"meta skuid {uid} {family} daddr {ip} meta l4proto {{ tcp, udp }} th dport 53 accept")
+    # Business DNS uses authenticated DoH. Reject stray classic DNS on both families.
+    lines.append(f"meta skuid {uid} meta l4proto {{ tcp, udp }} th dport 53 reject")
     v4 = ", ".join(x for x in model.BLOCKED if ":" not in x)
     v6 = ", ".join(x for x in model.BLOCKED if ":" in x)
     lines += [f"meta skuid {uid} ip daddr {{ {v4} }} reject",
@@ -590,7 +608,10 @@ def guard_rules(uid, resolvers):
     # Linux routes locally assigned addresses via lo. Keep the two public IPv4
     # paths used by the VLESS carrier and the HTTPS data check.
     lines += [f'oifname "lo" meta skuid {uid} meta nfproto ipv4 tcp dport {{ 443, 8443 }} accept',
-              f'oifname "lo" meta skuid {uid} reject', "}", "}"]
+              f'oifname "lo" meta skuid {uid} reject', "}"]
+    if he:
+        lines.extend(tunnel.guard(he))
+    lines.append("}")
     return "\n".join(lines) + "\n"
 
 
@@ -602,16 +623,8 @@ def firewall():
     state = read_json(owned, {"ufw": []})
     if existing and not state.get("guard_owned"):
         raise Error("发现同名未知防火墙表，拒绝覆盖")
-    resolvers = []
-    for line in Path("/etc/resolv.conf").read_text().splitlines():
-        if line.startswith("nameserver "):
-            address = line.split()[1]
-            try:
-                ipaddress.ip_address(address)
-                resolvers.append(address)
-            except ValueError:
-                pass
-    rules = guard_rules(uid, resolvers)
+    he = read_json(ETC / "he.json", {}).get("config")
+    rules = guard_rules(uid, he=he)
     script = ("delete table inet argosbx_hy2\n" if existing else "") + rules
     # A single nft transaction: there is no empty-table window.
     run(["nft", "-c", "-f", "-"], input=script)
@@ -623,6 +636,7 @@ def firewall():
     payload = json.loads(run(["nft", "-j", "list", "table", "inet", "argosbx_hy2"]).stdout)
     state["guard_digest"] = maintenance.firewall_digest(payload)
     state["guard_policy"] = GUARD_POLICY_VERSION
+    state["guard_he"] = he
     save(owned, state)
 
 
@@ -631,7 +645,8 @@ def verify_firewall():
     result = run(["nft", "-j", "list", "table", "inet", "argosbx_hy2"], check=False)
     if result.returncode or not state.get("guard_owned") or not state.get("guard_digest"):
         raise Error("私网防护规则缺失或尚未登记完整性，请运行 argosbx repair")
-    if state.get("guard_policy") != GUARD_POLICY_VERSION:
+    if (state.get("guard_policy") != GUARD_POLICY_VERSION or
+            state.get("guard_he") != read_json(ETC / "he.json", {}).get("config")):
         raise Error("代理防护规则需要更新，请运行 argosbx repair")
     if maintenance.firewall_digest(json.loads(result.stdout)) != state["guard_digest"]:
         raise Error("私网防护规则不完整，请运行 argosbx repair")
@@ -898,7 +913,7 @@ def cleanup_generations():
 
 def tune():
     result = network.enable(ETC, run, save, atomic)
-    print("网络状态：" + json.dumps(result, ensure_ascii=False))
+    print("已检查网络参数。详细信息可在 aaa 的更多管理中查看。")
     if not result["udp_buffers_ok"]:
         print("UDP 缓冲区目标未完全生效；保留宿主机限制或管理员设置。", file=sys.stderr)
     return result
@@ -909,33 +924,21 @@ def undo_tune():
 
 
 def verify_apt_policy():
-    env = {key: value for key, value in os.environ.items() if key != "APT_CONFIG"}
-    config = run(["apt-config", "dump"], timeout=10, env=env).stdout
-    values = dict(re.findall(r'^([\w:-]+)\s+"([^"\n]*)";$', config.lower(), re.M))
-    conflicts = [key for key in APT_KEYS if values.get(key.lower()) != "0"]
-    if conflicts:
-        raise Error("APT 自动更新禁用未生效，检查更高优先级设置：" + ", ".join(conflicts))
+    if APT_POLICY.exists() and read_json(ETC / "apt-policy.json", {}).get("file") == str(APT_POLICY):
+        raise Error("旧版自动更新限制仍在，请检查管理员是否修改了策略文件")
 
 
 def apt_policy(remove=False):
+    """Retire only the exact override installed by older AAA releases."""
     record = ETC / "apt-policy.json"
-    content = APT_MARKER + "".join(f'{key} "0";\n' for key in APT_KEYS)
-    owned = read_json(record, {}).get("file") == str(APT_POLICY)
-    if APT_POLICY.is_symlink() or (APT_POLICY.exists() and
-            (not APT_POLICY.is_file() or APT_POLICY.read_text() != content or not owned)):
-        if remove:
-            print("APT 策略文件已由其他管理员管理，予以保留。", file=sys.stderr)
+    expected = APT_MARKER + "".join(f'{key} "0";\n' for key in APT_KEYS)
+    if read_json(record, {}).get("file") == str(APT_POLICY):
+        if APT_POLICY.is_symlink() or (APT_POLICY.exists() and
+                (not APT_POLICY.is_file() or APT_POLICY.read_text() != expected)):
+            print("APT 策略已由管理员修改，原样保留。", file=sys.stderr)
             return
-        raise Error("AAA 的 APT 策略文件已被修改或不属于本项目，未覆盖")
-    if remove:
-        if owned:
-            APT_POLICY.unlink(missing_ok=True)
-            record.unlink(missing_ok=True)
-        return
-    if not APT_POLICY.exists():
-        save(record, {"file": str(APT_POLICY)})
-        atomic(APT_POLICY, content, 0o644)
-    verify_apt_policy()
+        APT_POLICY.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
 
 
 def reality_keypair(binary):
@@ -952,7 +955,7 @@ def pending_engine_updates(deployment):
     lockdata = read_json(APP / "dependencies.lock.json")
     releases.validate_lock(lockdata)
     dependencies = lockdata["dependencies"]
-    return {binary: dependencies[binary] for binary in ("sing-box", "caddy")
+    return {binary: dependencies[binary] for binary in ("sing-box", "caddy", "lego")
             if releases.version_tuple(installed[binary]) < releases.version_tuple(dependencies[binary]["version"])}
 
 
@@ -999,7 +1002,7 @@ def install(args):
                 activate(stage, read_json(STATE), force=force)
         enable_units(changed)
         print("检测到已安装，保留现有服务和凭据。")
-        return subscription() if not os.environ.get("ARGOSBX_APP_DEPLOY") else None
+        return subscription() if not (os.environ.get("ARGOSBX_APP_DEPLOY") or os.environ.get("AAA_SETUP")) else None
     preflight()
     pending = read_json(DATA / "pending.json")
     if pending and ("domain" not in pending or (pending.get("node") and pending["node"].get("schema") != 2)):
@@ -1014,7 +1017,8 @@ def install(args):
     if not pending:
         save(DATA / "pending.json", {"domain": domain})
     apt_policy()
-    dns_preflight({"domain": domain}, server_ip=args.server_ip)
+    print("正在检查域名和网络…")
+    address = dns_preflight({"domain": domain}, server_ip=args.server_ip)
     reality_target_check()
     identities()
     ingress(args.firewall_external)
@@ -1022,6 +1026,7 @@ def install(args):
     lockdata = read_json(APP / "dependencies.lock.json")
     releases.validate_lock(lockdata)
     versions = {}
+    print("正在下载并校验官方组件…")
     event("downloading")
     for binary in ("sing-box", "caddy", "lego"):
         dep = lockdata["dependencies"][binary]
@@ -1031,9 +1036,12 @@ def install(args):
     save(stage / "versions.json", versions)
     if node is None:
         node = model.new_node(domain, *reality_keypair(stage / "bin/sing-box"))
+        if isinstance(address, str):
+            node["endpoint_ip"] = model.endpoint_ipv4(address)
         if args.obfs == "salamander":
             node.update(obfs="salamander", obfs_password=secrets.token_urlsafe(32))
         save(DATA / "pending.json", {"domain": domain, "node": node})
+    print("正在申请证书并验证连接…")
     cert, key = obtain_certificate(node, stage / "bin/lego", email, "http", args.firewall_external)
     write_generation(stage, node, cert, key)
     tune()
@@ -1043,7 +1051,7 @@ def install(args):
     activate(stage, state, public=True)
     enable_units(changed)
     (DATA / "pending.json").unlink(missing_ok=True)
-    if not os.environ.get("ARGOSBX_APP_DEPLOY"):
+    if not os.environ.get("ARGOSBX_APP_DEPLOY") and not os.environ.get("AAA_SETUP"):
         subscription()
 
 
@@ -1054,6 +1062,7 @@ def subscription():
     url = model.subscription(node)
     print("私人订阅（Clash Verge Rev / Shadowrocket 使用同一个链接，请勿分享）：\n" + url)
     print(run(["qrencode", "-t", "ANSIUTF8"], input=url).stdout)
+    print("电脑选「自动选择」并打开虚拟网卡。小火箭选「代理」模式。输入 aaa 可再次查看。")
 
 
 def status():
@@ -1065,6 +1074,7 @@ def status():
         print("尚未完成安装；可重复执行安装命令继续。")
         return
     stage = current()
+    print("HE 状态：" + json.dumps({k: v for k, v in read_json(ETC / "he.json", {}).items() if k in ("online", "checked", "address", "period")}))
     print("版本：" + json.dumps(read_json(stage / "versions.json"), ensure_ascii=False))
     for service in SERVICES:
         data = run(["systemctl", "show", service, "-p", "ActiveState", "-p", "NRestarts", "-p", "Result"], check=False).stdout.strip()
@@ -1076,7 +1086,7 @@ def status():
     print("证书续期：" + json.dumps(read_json(DATA / "renewal.json", {}), ensure_ascii=False))
     try:
         verify_apt_policy()
-        print("APT 周期性更新：三项均已禁用")
+        print("APT 更新由系统管理员的原有策略决定")
     except Error as exc:
         print(str(exc))
     try:
@@ -1105,6 +1115,8 @@ def check_update():
 
 def update(args):
     spec = check_update()
+    if getattr(args, "expected", None) not in (None, spec["version"]):
+        raise Error("可用版本已改变，请重新检查更新")
     old = current()
     versions = read_json(old / "versions.json")
     if versions["sing-box"] == spec["version"]:
@@ -1143,11 +1155,14 @@ def rollback():
     oldnode = read_json(current() / "node.json")
     newnode = read_json(stage / "node.json")
     non_credentials = {"name", "endpoint_ip", "vless_udp_rate"}
+    non_credentials.add("he")
     if ({key: value for key, value in oldnode.items() if key not in non_credentials} !=
             {key: value for key, value in newnode.items() if key not in non_credentials}):
         raise Error("上一版本含旧凭据；为避免恢复已撤销密码，不能普通回滚，请使用 repair 或再次 rotate")
-    if "caddy" in pending_engine_updates(stage):
-        raise Error("上一版本的 Caddy 低于当前安全版本，拒绝回滚")
+    if oldnode.get("he") != newnode.get("he"):
+        raise Error("请通过 IPv6 管理更改隧道，不能跨隧道配置回滚")
+    if pending_engine_updates(stage):
+        raise Error("上一版依赖低于本版安全基线，已保留当前版本")
     if not current_exports(stage, newnode):
         original = stage
         stage = copy_generation(original)
@@ -1479,6 +1494,11 @@ def health(heal=False):
         if stage is not None and not issues and timestamp - history.get("last_data_check", 0) >= 300:
             history.update(last_data_check=timestamp, protocols=protocol_health(stage))
         save(history_path, history)
+    if heal and not issues and stage and (ETC / "he.json").exists():
+        try:
+            maintain_he(stage)
+        except (Error, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            warnings.append("HE 隧道未通过检查，保留 IPv4 代理。" + safe_error(exc))
     diagnostics = {}
     if timestamp - history.get("last_apt_check", 0) >= 3600 or not heal:
         try:
@@ -1539,6 +1559,8 @@ def uninstall(purge):
             unit_names.append(name)
     for name in unit_names:
         run(["systemctl", "disable", "--now", name], check=False)
+    if (ETC / "he.json").exists():
+        tunnel.stop(run, read_json(ETC / "he.json"))
     rollback_ingress()
     cleanup_http_challenge()
     undo_tune()
@@ -1561,7 +1583,7 @@ def uninstall(purge):
             shutil.rmtree(path)
         print("本项目配置、Cloudflare 凭据及敏感历史版本已清除。")
     else:
-        print("服务与规则已移除；敏感备份仍在 /var/lib/argosbx-hy2，API Token 仍在 /etc/argosbx-hy2。")
+        print("服务与规则已移除，原凭据和配置仍保存在本机备份中。")
         print("重新安装会从备份恢复原凭据。彻底清除请运行 argosbx uninstall --purge。")
     print("管理程序保留以便恢复/清除；未移除系统软件包、用户或任何其他站点。")
 
@@ -1585,17 +1607,132 @@ def rollback_new_install():
         save(ETC / "firewall.json", {"ufw": []})
 
 
-def menu():
-    choices = {"1": subscription, "2": status, "3": repair, "4": lambda: update(argparse.Namespace(retry=False)),
-               "5": rollback, "6": renew, "7": lambda: rotate("both"), "8": health,
-               "9": lambda: uninstall(False)}
-    print("\nArgoSBX-HY2\n1 订阅链接\n2 状态\n3 修复/重启\n4 更新内核\n5 回滚\n6 续期证书\n7 轮换全部凭据\n8 健康检查\n9 卸载（保留备份）\n0 退出")
-    choice = input("选择：").strip()
-    if choice in choices:
-        if choice in ("3", "4", "5", "7", "9"):
-            recover()
-            cleanup_http_challenge()
-        choices[choice]()
+def maintain_he(stage, force=False, rotate=False):
+    path = ETC / "he.json"
+    state = read_json(path)
+    config = read_json(stage / "node.json").get("he")
+    if not config:
+        if state:  # interrupted setup or cleanup
+            release_he(state)
+        return
+    if not state or state["config"] != config:
+        raise Error("隧道登记与当前节点不一致，请检查 HE 配置")
+    now_ts = time.time()
+    if (not force and 0 <= now_ts - state.get("checked", 0) < 240
+            and (state.get("period") == tunnel.period(now_ts) or state.get("pending"))):
+        info = tunnel.link(run)
+        if info and "UP" in info.get("flags", ()) and tunnel.owned(info, state):
+            return
+    verify_firewall()
+    if not tunnel.update(run, state, lambda value: save(path, value), rotate=rotate):
+        raise Error("新出口未通过 HTTPS 验证，已保留原可用路径，稍后自动重试")
+
+
+def release_he(state):
+    tunnel.stop(run, state)
+    (ETC / "he.json").unlink(missing_ok=True)
+    firewall()
+
+
+def configure_he(args):
+    import pwd
+    path = ETC / "he.json"
+    old = current()
+    node = read_json(old / "node.json")
+    state = read_json(path)
+    if args.mode == "rotate":
+        if not node.get("he"):
+            raise Error("请先在 IPv6 管理中配置 HE")
+        maintain_he(old, force=True, rotate=True)
+        print("已验证并更换 IPv6 出口。订阅地址不变。")
+        return
+    if args.mode == "off":
+        if not state:
+            raise Error("当前没有登记 HE 隧道")
+        if node.pop("he", None):
+            stage = copy_generation(old)
+            write_generation(stage, node, old / "tls/fullchain.pem", old / "tls/key.pem", read_json(old / "ua.json", []))
+            activate(stage, read_json(STATE))
+        release_he(state)
+        print("已关闭 HE，IPv4 代理已保留。请刷新原订阅。")
+        return
+    if node.get("he") or state:
+        raise Error("已登记 HE，请先检查并修复。更换隧道前请在 IPv6 管理中关闭旧隧道")
+    cfg = args.details
+    verify_server_address(cfg["client4"])
+    verify_firewall()
+    tunnel.preflight(run, cfg)
+    state = {"config": cfg, "owner": "aaa-" + secrets.token_hex(12),
+             "uid": pwd.getpwnam("argosbx-hy2").pw_uid}
+    save(path, state)
+    try:
+        firewall()
+        if not tunnel.update(run, state, lambda value: save(path, value)):
+            raise Error("HE 未连通，请核对端点、IP 协议 41 和云防火墙。原代理保持不变")
+        node["he"] = cfg
+        node.setdefault("endpoint_ip", cfg["client4"])
+        stage = copy_generation(old)
+        write_generation(stage, node, old / "tls/fullchain.pem", old / "tls/key.pem", read_json(old / "ua.json", []))
+        activate(stage, read_json(STATE))
+    except BaseException:
+        if not JOURNAL.exists() and current() == old:
+            release_he(state)
+        raise
+    print("HE 出口已通过 HTTPS 验证。每天北京时间 04:00 后自动更换，已导入的设备请刷新原订阅。")
+
+
+def summary():
+    if JOURNAL.exists() or not CURRENT.is_symlink():
+        print("  服务    部署未完成，请选 2 检查")
+        return
+    stage = current()
+    try:
+        check_proxy_listeners()
+        check_web_listener()
+        verify_firewall()
+        print("  服务    本机运行正常")
+    except (Error, OSError, subprocess.TimeoutExpired):
+        print("  服务    需要检查，请选 2")
+    if read_json(stage / "node.json").get("he"):
+        he = read_json(ETC / "he.json", {})
+        info = tunnel.link(run)
+        online = (he.get("online") and 0 <= time.time() - he.get("checked", 0) < 600
+                  and info and "UP" in info.get("flags", ()) and tunnel.owned(info, he))
+        print("  IPv6    " + ("HE 正常 · 每日更换出口" if online else "待恢复 · 保留 IPv4 代理"))
+    else:
+        print("  IPv6    未配置 HE · 可在更多管理中启用")
+    cert = run(["openssl", "x509", "-in", stage / "tls/fullchain.pem", "-checkend", "1209600", "-noout"], check=False)
+    active = run(["systemctl", "is-active", "--quiet", "argosbx-renew.timer"], check=False)
+    print("  证书    " + ("有效 · 自动续期" if not cert.returncode and not active.returncode else "请选 2 检查续期"))
+
+
+def doctor():
+    if not CURRENT.is_symlink():
+        raise Error("尚未安装，请重新运行安装脚本")
+    # An expired certificate cannot pass the normal repair transaction.
+    issues = local_health_issues(current())
+    needs_cert = "certificate" in issues
+    if needs_cert:
+        print("正在恢复证书…")
+        try:
+            verify_firewall()
+        except Error:
+            firewall()
+        renew()
+        issues = local_health_issues(current())
+    if issues:
+        print("发现本机异常，正在修复…")
+        repair()
+    enable_units(set_units())
+    if not needs_cert:
+        renew()
+    health()
+    stage = current()
+    if read_json(stage / "node.json").get("he"):
+        maintain_he(stage, force=True)
+    for name, info in protocol_health(stage).items():
+        print({"vless": "VLESS", "hy2": "Hysteria2", "vless-rate": "兼容模式"}[name],
+              "本机转发正常" if info["data"] == "DATA_OK" else "转发未确认，请检查服务器出站网络")
 
 
 def safe_error(exc):
@@ -1621,6 +1758,10 @@ def main(argv=None):
     ins.add_argument("--server-ip", help="NAT VPS 的显式公网 IPv4；默认与本机接口地址比对")
     ins.add_argument("--firewall-external", action="store_true")
     upd = sub.add_parser("update")
+    upd.add_argument("--expected", help=argparse.SUPPRESS)
+    sub.add_parser("he").add_argument("mode", choices=("setup", "rotate", "off", "offer"))
+    sub.add_parser("summary")
+    sub.add_parser("doctor")
     upd.add_argument("--retry", action="store_true")
     for name in ("subscription", "status", "repair", "rollback", "check-update", "firewall", "network", "recover"):
         sub.add_parser(name)
@@ -1659,6 +1800,16 @@ def main(argv=None):
     had_current = CURRENT.is_symlink()
     try:
         args.arch = root_platform()
+        if args.command is None:
+            from .console import menu
+            menu()
+            return 0
+        if args.command == "he" and args.mode in ("setup", "offer"):
+            if args.mode == "offer" and (not sys.stdin.isatty() or read_json(current() / "node.json").get("he")):
+                return 0
+            args.details = tunnel.prompt()
+            if not args.details:
+                return 0
         if args.command == "netdiag":
             print(json.dumps(network.diagnostics(run, args.seconds), ensure_ascii=False, indent=2))
             return 0
@@ -1690,7 +1841,7 @@ def main(argv=None):
             elif args.command == "renew":
                 if not JOURNAL.exists():
                     cleanup_http_challenge()
-            elif args.command not in (None, "health", "subscription", "status", "check-update"):
+            elif args.command not in (None, "health", "subscription", "status", "summary", "check-update"):
                 recover()
                 cleanup_http_challenge()
             command = args.command
@@ -1714,15 +1865,15 @@ def main(argv=None):
                 add_ua(args)
             elif command == "uninstall":
                 uninstall(args.purge)
+            elif command == "he":
+                configure_he(args)
             elif command == "health":
                 health(args.heal)
             elif command == "renew":
                 renew(args.scheduled)
             elif command:
-                {"subscription": subscription, "status": status, "repair": repair, "rollback": rollback,
+                {"summary": summary, "doctor": doctor, "subscription": subscription, "status": status, "repair": repair, "rollback": rollback,
                  "check-update": check_update, "firewall": firewall, "network": tune}[command]()
-            else:
-                menu()
         return 0
     except Busy as exc:
         if (args.command == "health" and args.heal) or (args.command == "renew" and args.scheduled):

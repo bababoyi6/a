@@ -100,7 +100,7 @@ class MaintenanceTests(unittest.TestCase):
             manager.verify_firewall()
 
     def test_stage_installs_only_pinned_engine_upgrades(self):
-        installed = {"sing-box": "v1.14.3", "caddy": "v2.11.10", "lego": "v4.32.0"}
+        installed = {"sing-box": "v1.14.3", "caddy": "v2.11.10", "lego": "v5.10.3"}
         save(self.stage / "versions.json", installed)
         updates = manager.pending_engine_updates(self.stage)
         self.assertEqual(list(updates), ["sing-box"])
@@ -109,7 +109,7 @@ class MaintenanceTests(unittest.TestCase):
             manager.stage_engine_updates(self.stage, updates)
         download.assert_called_once_with(updates["sing-box"]["assets"]["amd64"], "sing-box",
                                          self.stage / "bin/sing-box", self.root / "cache")
-        self.assertEqual(manager.read_json(self.stage / "versions.json"), {**installed, "sing-box": "v1.14.4"})
+        self.assertEqual(manager.read_json(self.stage / "versions.json"), {**installed, "sing-box": "v1.14.11"})
 
     def test_proxy_probe_stops_before_forwarding_if_client_never_listens(self):
         save(self.stage / "node.json", self.node)
@@ -255,44 +255,23 @@ class MaintenanceTests(unittest.TestCase):
         policy = self.root / "99zz-aaa"
         admin = self.root / "20auto-upgrades"
         admin.write_text('APT::Periodic::Unattended-Upgrade "1";')
-        expected = "".join(f'{key} "0";\n' for key in manager.APT_KEYS)
-        def atomic(path, content, _mode):
-            path.write_text(content)
-        with patch.object(manager, "APT_POLICY", policy), patch.object(manager, "atomic", side_effect=atomic), \
-                patch.object(manager, "run", return_value=result(expected)) as run:
+        expected = manager.APT_MARKER + "".join(f'{key} "0";\n' for key in manager.APT_KEYS)
+        with patch.object(manager, "APT_POLICY", policy):
             manager.apt_policy()
-            self.assertTrue(policy.is_file())
-            run.return_value = result(expected.replace('"0"', '"1"', 1))
-            with self.assertRaisesRegex(manager.Error, "更高优先级"):
-                manager.verify_apt_policy()
-            manager.apt_policy(remove=True)
+            self.assertFalse(policy.exists())
+            policy.write_text(expected)
+            manager.apt_policy()
+            self.assertTrue(policy.exists(), "unowned file must survive")
+            save(self.root / "apt-policy.json", {"file": str(policy)})
+            manager.apt_policy()
             self.assertFalse(policy.exists())
             self.assertIn('"1"', admin.read_text())
             policy.write_text("admin")
+            save(self.root / "apt-policy.json", {"file": str(policy)})
             manager.apt_policy(remove=True)
             self.assertEqual(policy.read_text(), "admin")
-
-    @unittest.skipUnless(shutil.which("apt-config"), "requires apt-config")
-    def test_apt_policy_priority_with_real_apt_config(self):
-        parts = self.root / "apt.conf.d"
-        parts.mkdir()
-        main_config = self.root / "apt.conf"
-        entry_config = self.root / "load.conf"
-        entry_config.write_text(f'Dir::Etc::Parts "{parts}";\nDir::Etc::Main "{main_config}";\n')
-        admin = parts / "20auto-upgrades"
-        admin.write_text('APT::Periodic::Unattended-Upgrade "1";')
-        policy = parts / manager.APT_POLICY.name
-        def run(args, **_kwargs):
-            return subprocess.run(args, capture_output=True, text=True, check=True,
-                                  env={**os.environ, "APT_CONFIG": str(entry_config)})
-        with patch.object(manager, "APT_POLICY", policy), patch.object(manager, "run", side_effect=run):
-            manager.apt_policy()
-            main_config.write_text('APT::Periodic::Unattended-Upgrade "1";')
-            with self.assertRaisesRegex(manager.Error, "Unattended-Upgrade"):
+            with self.assertRaises(manager.Error):
                 manager.verify_apt_policy()
-            manager.apt_policy(remove=True)
-        self.assertEqual(admin.read_text(), 'APT::Periodic::Unattended-Upgrade "1";')
-        self.assertFalse(policy.exists())
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
     def test_certificate_validation_chain_san_key_and_validity(self):

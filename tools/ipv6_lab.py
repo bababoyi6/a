@@ -1,0 +1,72 @@
+"""Run only in a disposable, empty network namespace. No connection to HE."""
+import argparse
+import json
+from pathlib import Path
+import sys
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from argosbx import tunnel, manager
+
+CONFIG = {"server4": "8.8.8.8", "client4": "9.9.9.9", "client6": "2606:4700:10::2",
+          "server6": "2606:4700:10::1", "prefix": "2606:4700:11::/64"}
+
+
+def lab(nft):
+    run = manager.run
+    if Path("/proc/1/ns/net").stat().st_ino == Path("/proc/self/ns/net").stat().st_ino:
+        raise RuntimeError("must run in an isolated network namespace")
+    if {i["ifname"] for i in json.loads(run(["ip", "-j", "link"]).stdout)} - {"lo", "sit0", "ip6tnl0", "tunl0"}:
+        raise RuntimeError("requires a fresh network namespace")
+    state = {"uid": 0, "owner": "aaa-lab", "config": CONFIG}
+    if nft:
+        run([nft, "-f", "-"], input=manager.guard_rules(0, he=CONFIG))
+        print("nft dual-stack guard: PASS")
+    tunnel.preflight(run, CONFIG)
+    # A virtual link exercises the real kernel route and address operations
+    # when (as on WSL) there is no SIT driver. No external traffic is sent.
+    simulated = run(["ip", "tunnel", "add", tunnel.DEV, "mode", "sit", "local", CONFIG["client4"],
+                     "remote", CONFIG["server4"], "ttl", "64"], check=False).returncode != 0
+    if simulated:
+        run(["ip", "link", "add", tunnel.DEV, "type", "dummy"])
+    run(["ip", "link", "set", tunnel.DEV, "alias", state["owner"]])
+    real_owned = tunnel.owned
+
+    def check_owner(info, data):
+        if simulated:
+            return info["ifalias"] == data["owner"] and info["linkinfo"]["info_kind"] == "dummy"
+        return real_owned(info, data)
+
+    def current():
+        return json.loads(run(["ip", "-6", "-j", "route", "get", "2606:4700:4700::1111", "uid", "0"]).stdout)[0]
+
+    with patch.object(tunnel, "owned", check_owner), patch.object(tunnel, "probe", return_value=True) as probe:
+        def update(when):
+            return tunnel.update(run, state, lambda _: None, timestamp=when)
+
+        assert update(1000)
+        old = state["address"]
+        assert current()["prefsrc"] == old
+        assert update(1300) and state["address"] == old
+        probe.side_effect = [False, True]
+        assert not update(87400) and state["address"] == old and current()["prefsrc"] == old
+        probe.side_effect = None
+        assert update(87700) and state["address"] != old and current()["prefsrc"] == state["address"]
+        addresses = json.loads(run(["ip", "-6", "-j", "addr", "show", "dev", tunnel.DEV]).stdout)[0]["addr_info"]
+        assert any(a["local"] == old and a["preferred_life_time"] == 0 for a in addresses)
+        probe.return_value = False
+        assert not update(88000) and not state["online"]
+        assert not run(["ip", "-6", "route", "show", "table", tunnel.TABLE], check=False).stdout.strip()
+        probe.return_value = True
+        assert update(88400)
+        tunnel.stop(run, state)
+        assert not tunnel.link(run)
+        assert tunnel.TABLE not in run(["ip", "-6", "rule", "show"]).stdout
+    print("Source selection, rotation, rollback, failure, recovery and cleanup: PASS",
+          "(dummy)" if simulated else "(SIT)")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--nft")
+    lab(parser.parse_args().nft)

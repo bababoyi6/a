@@ -416,13 +416,15 @@ def deploy(layout, app, args):
             alias = layout.alias
             if alias.is_symlink() or (alias.exists() and not alias.read_bytes().startswith(b'#!/bin/sh\n# Managed by ArgoSBX-HY2\n')):
                 raise RuntimeError('已有未知 aaa 命令，拒绝覆盖')
-            atomic(alias, b'#!/bin/sh\n# Managed by ArgoSBX-HY2\nexec /usr/local/bin/argosbx subscription\n', 0o755)
+            atomic(alias, b'#!/bin/sh\n# Managed by ArgoSBX-HY2\nexec /usr/local/bin/argosbx "$@"\n', 0o755)
             remove_journal(layout)
         except BaseException:
             if tx is not None:
                 recover(layout, tx)
             raise
         # A disconnected terminal after commit must not roll back healthy code.
+        if os.environ.get("AAA_SETUP"):
+            return
         sys.stdout.flush()
         sys.stdout.buffer.write(subscription)
         sys.stdout.buffer.flush()
@@ -437,6 +439,10 @@ def main():
         deploy(layout, sys.argv[2], sys.argv[3:])
         return
     args = sys.argv[2:]
+    if not args:
+        # The console delegates each operation to a freshly locked launcher.
+        # Never inherit a shared application lock across interactive prompts.
+        os.execv(sys.executable, [sys.executable, '-I', '-B', str(layout.link / 'entry.py')])
     tx = json.loads(layout.journal.read_text()) if layout.journal.exists() else None
     if args and args[0] in ('network', 'firewall') and tx and owner_alive(tx):
         # Candidate activation holds the exclusive app lock and waits for these

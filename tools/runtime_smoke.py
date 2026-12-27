@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import copy
 import http.client
+import http.server
 import hashlib
 import json
 from pathlib import Path
@@ -81,7 +82,43 @@ def socks(port, host, target_port):
         yield sock
 
 
-def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
+def dns_fixture(server, root, ca):
+    """Real TLS resolver with deterministic answers, including a failed primary."""
+    queries = []
+
+    class DoH(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers["Content-Length"]))
+            end = data.index(b"\x00", 12) + 5
+            question = data[12:end]
+            queries.append((self.path, question))
+            if self.path == "/primary" and b"fallback" in question:
+                self.send_error(503)
+                return
+            answer = (b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + socket.inet_aton("127.0.0.1")
+                      if question[-4:-2] == b"\x00\x01" else b"")
+            body = data[:2] + struct.pack("!HHHHH", 0x8180, 1, int(bool(answer)), 0, 0) + question + answer
+            self.send_response(200)
+            self.send_header("Content-Type", "application/dns-message")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    fixture = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DoH)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(root / "tls/fullchain.pem", root / "tls/key.pem")
+    fixture.socket = context.wrap_socket(fixture.socket, server_side=True)
+    for resolver in server["dns"]["servers"]:
+        resolver.update(server="127.0.0.1", server_port=fixture.server_port, path="/" + resolver["tag"])
+        resolver["tls"].update(server_name="node.example.com", certificate_path=ca.as_posix())
+    threading.Thread(target=fixture.serve_forever, daemon=True).start()
+    return fixture, queries
+
+
+def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=False):
     processes = []
     with tempfile.TemporaryDirectory(prefix="ahy2-runtime-") as tmp:
         root = Path(tmp)
@@ -90,6 +127,11 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
         pair = subprocess.run([sb, "generate", "reality-keypair"], check=True, capture_output=True, text=True).stdout
         node = model.new_node("node.example.com", re.search(r"PrivateKey:\s*(\S+)", pair)[1],
                               re.search(r"PublicKey:\s*(\S+)", pair)[1])
+        if dual:
+            if Path("/proc/1/ns/net").stat().st_ino == Path("/proc/self/ns/net").stat().st_ino:
+                raise RuntimeError("dual-stack smoke test requires a private network namespace")
+            from ipv6_lab import CONFIG
+            node["he"] = CONFIG
         if mihomo:
             node.update(endpoint_ip="1.1.1.1", vless_udp_rate={"up_mbps": 12, "down_mbps": 30})
         if obfs == "salamander":
@@ -115,7 +157,7 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
         server["inbounds"][0]["listen_port"] = free_port()
         server["inbounds"][1]["listen_port"] = udp_port
         for inbound in server["inbounds"]:
-            inbound["listen"] = "127.0.0.1"
+            inbound["listen"] = "::" if dual else "127.0.0.1"
         server["inbounds"][0]["tls"]["reality"]["handshake"].update(server="127.0.0.1", server_port=tcp_port)
         server["inbounds"][1]["masquerade"]["directory"] = (root / "public").as_posix()
         # TEST FIXTURE ONLY: permit the local Caddy port to prove data transfer
@@ -140,6 +182,8 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
         outbound = client["outbounds"][0]
         outbound.update(server="127.0.0.1", server_port=udp_port)
         outbound["tls"]["certificate_path"] = ca.as_posix()
+        if not external:
+            fixture, queries = dns_fixture(server, root, ca)
         for name, content in [("server", server), ("client", client), ("vless-client", vless_client)]:
             (root / f"{name}.json").write_text(json.dumps(content), encoding="utf-8")
         try:
@@ -157,7 +201,7 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
                     return res.status, dict((k.lower(), v) for k, v in res.getheaders()), res.read()
                 finally:
                     conn.close()
-            for _ in range(50):
+            for _ in range(200):
                 if any(p.poll() is not None for p in processes):
                     raise RuntimeError("A smoke-test engine exited unexpectedly")
                 try:
@@ -208,6 +252,16 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
                     secure.sendall(b"GET / HTTP/1.1\r\nHost: node.example.com\r\nConnection: close\r\n\r\n")
                     assert b"200 OK" in secure.recv(4096)
             print("Real VLESS REALITY Vision local data relay: PASS")
+            if not external:
+                for host in ("primary.test", "fallback.test"):
+                    with socks(local_port, host, tcp_port) as raw:
+                        with context.wrap_socket(raw, server_hostname="node.example.com") as secure:
+                            secure.sendall(b"GET / HTTP/1.1\r\nHost: node.example.com\r\nConnection: close\r\n\r\n")
+                            assert b"200 OK" in secure.recv(4096)
+                assert any(p == "/primary" and b"primary" in q for p, q in queries)
+                assert not any(p == "/secondary" and b"primary" in q for p, q in queries)
+                assert any(p == "/secondary" and b"fallback" in q for p, q in queries)
+                print("Real DoH primary and encrypted fallback: PASS")
             # Exercise real HY2 UDP relay via SOCKS5 UDP ASSOCIATE, not just TCP
             # over the QUIC transport. The echo exception exists only here.
             with socket.create_connection(('127.0.0.1', local_port), timeout=5) as control:
@@ -268,12 +322,19 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
                 template = model.clash_config(node).replace('server: "1.1.1.1"', 'server: "127.0.0.1"')
                 template = template.replace('https://www.gstatic.com/generate_204',
                                             f'http://127.0.0.1:{probe_port}/generate_204')
-                template = template.replace('interval: 120', 'interval: 1').replace('timeout: 5000', 'timeout: 1000')
+                template = template.replace('interval: 30', 'interval: 1').replace('timeout: 4000', 'timeout: 1000')
+                # Never capture the host running an isolated SOCKS fixture.
+                template = template.replace('tun:\n  enable: true', 'tun:\n  enable: false')
                 template = template.replace('    skip-cert-verify: false',
                                             f'    skip-cert-verify: false\n    fingerprint: "{pin}"')
+                if dual:
+                    template = template.replace(CONFIG["client6"], "::1")
                 reality_port = server["inbounds"][0]["listen_port"]
 
                 def mihomo_request(label, ports, policy, should_connect=True):
+                    if dual and len(ports) == 4:
+                        # Force the IPv6 endpoints down to exercise IPv4 recovery.
+                        ports = [free_port(), free_port(socket.SOCK_DGRAM), *ports]
                     mhport = free_port()
                     yaml = template.replace('mixed-port: 7890', f'mixed-port: {mhport}')
                     yaml = yaml.replace('  - MATCH,PROXY', f'  - MATCH,{policy}')
@@ -295,7 +356,7 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
                             time.sleep(.1)
                     else:
                         raise RuntimeError(f'Mihomo runtime fixture never listened ({label})')
-                    deadline = time.monotonic() + 12
+                    deadline = time.monotonic() + (12 if should_connect else 3)
                     while True:
                         try:
                             with socks(mhport, '127.0.0.1', tcp_port) as raw:
@@ -305,24 +366,32 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
                                     response = http.client.HTTPResponse(secure)
                                     response.begin()
                                     assert response.status == 200 and b'This site is online' in response.read()
-                            assert should_connect, "VLESS UDP unexpectedly bypassed its failed carrier"
+                            assert should_connect, f"{label} unexpectedly bypassed its failed proxy"
                             break
                         except (OSError, EOFError):
-                            if not should_connect:
-                                break
                             if time.monotonic() >= deadline:
+                                if not should_connect:
+                                    break
                                 raise
                             time.sleep(0.25)
                     mh.terminate()
                     mh.wait(timeout=5)
 
                 unavailable = free_port(socket.SOCK_DGRAM)
-                mihomo_request("hy2-fallback", [free_port(), udp_port, reality_port, udp_port, reality_port], "PROXY")
+                if dual:
+                    ports = [reality_port, udp_port, free_port(), unavailable, unavailable, free_port()]
+                    mihomo_request("v6-vless", ports, "VLESS 6")
+                    mihomo_request("v6-hy2", ports, "Hysteria2 6")
+                    print("Mihomo IPv6 VLESS + HY2 loopback: PASS")
+                mihomo_request("hy2-fallback", [free_port(), udp_port, udp_port, reality_port], "PROXY")
+                mihomo_request("both-offline", [free_port(), unavailable, unavailable, free_port()], "PROXY",
+                               should_connect=False)
+                print("Mihomo both proxies offline, no direct HTTPS fallback: PASS")
                 print(f"Real Mihomo AUTO fallback to authenticated HY2 ({obfs}): PASS")
-                mihomo_request("vless-udp", [reality_port, udp_port, reality_port, udp_port, reality_port], model.VLESS_UDP)
-                mihomo_request("carrier-offline", [reality_port, udp_port, reality_port, unavailable, reality_port],
+                mihomo_request("vless-udp", [reality_port, udp_port, udp_port, reality_port], model.VLESS_UDP)
+                mihomo_request("carrier-offline", [reality_port, udp_port, unavailable, reality_port],
                                model.VLESS_UDP, should_connect=False)
-                mihomo_request("tcp-fallback", [reality_port, udp_port, reality_port, unavailable, reality_port],
+                mihomo_request("tcp-fallback", [reality_port, udp_port, unavailable, reality_port],
                                model.VLESS_HIGH_LOSS)
                 print("Real Mihomo VLESS over authenticated UDP and TCP fallback: PASS")
             # A reachable local sentinel distinguishes rejection from a closed port.
@@ -374,6 +443,9 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None):
             if external:
                 print("Real HY2 authentication + public HTTPS request: PASS")
         finally:
+            if not external:
+                fixture.shutdown()
+                fixture.server_close()
             echo.close()
             for proc in reversed(processes):
                 proc.terminate()
@@ -391,7 +463,8 @@ if __name__ == "__main__":
     parser.add_argument("--openssl", default="openssl")
     parser.add_argument("--external", action="store_true", help="Also request example.com through HY2")
     parser.add_argument("--obfs", choices=['none','salamander'], default='none')
+    parser.add_argument('--dual', action='store_true')
     parser.add_argument('--mihomo')
     args = parser.parse_args()
     smoke(str(Path(args.sing_box).resolve()), str(Path(args.caddy).resolve()), args.openssl, args.external,args.obfs,
-          str(Path(args.mihomo).resolve()) if args.mihomo else None)
+          str(Path(args.mihomo).resolve()) if args.mihomo else None, args.dual)

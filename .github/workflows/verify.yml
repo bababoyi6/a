@@ -38,12 +38,15 @@ jobs:
         run: |
           python3 tools/make_release.py --repo "$GITHUB_REPOSITORY"
           (cd dist && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum -c aaa-*.sh.sha256 && bash aaa-*.sh --verify)
+          shellcheck dist/aaa-*.sh
           grep -Fxq "archive_sha256='$(cut -d ' ' -f1 dist/SHA256SUMS)'" dist/quick.sh
           grep -Fq "/download/v$(cat VERSION)/argosbx-hy2-v$(cat VERSION).tar.gz'" dist/quick.sh
           bash -n dist/quick.sh
           shellcheck dist/quick.sh
           python3 tools/make_release.py --output dist/rebuild --repo "$GITHUB_REPOSITORY"
           cmp "dist/argosbx-hy2-v$(cat VERSION).tar.gz" "dist/rebuild/argosbx-hy2-v$(cat VERSION).tar.gz"
+          cmp "dist/aaa-$(cat VERSION).sh" "dist/rebuild/aaa-$(cat VERSION).sh"
           mkdir -p dist/verify
           tar -xzf dist/argosbx-hy2-v$(cat VERSION).tar.gz -C dist/verify
           (cd dist/verify/argosbx-hy2 && sha256sum -c MANIFEST.sha256)

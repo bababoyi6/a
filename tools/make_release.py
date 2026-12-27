@@ -1,5 +1,6 @@
 """Build a deterministic, source-inclusive release and a hash-pinned install command."""
 import argparse
+import base64
 import gzip
 import hashlib
 import io
@@ -15,6 +16,44 @@ def sources():
                                          "LICENSE", "NOTICE.md")]
     selected += sorted((ROOT / "argosbx").glob("*.py"))
     return sorted(set(selected), key=lambda p: p.relative_to(ROOT).as_posix())
+
+
+def single_file(archive, digest, version):
+    """One portable file for SSH uploads, with a read-only integrity check."""
+    installer = archive.with_name(f"aaa-{version}.sh")
+    header = """#!/usr/bin/env bash
+# AAA __VERSION__ · GPL-3.0-or-later
+set -Eeuo pipefail
+umask 077
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+tmp=$(mktemp -d /tmp/aaa-install.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+printf '%s\\n' '正在校验 AAA __VERSION__ 安装包…'
+base64 --decode > "$tmp/aaa.tar.gz" <<'AAA_ARCHIVE'
+"""
+    footer = """AAA_ARCHIVE
+(
+  cd "$tmp"
+  echo '__DIGEST__  aaa.tar.gz' | sha256sum --quiet -c -
+  tar -xzf aaa.tar.gz
+  cd argosbx-hy2
+  sha256sum --quiet -c MANIFEST.sha256
+)
+if [[ ${1:-} == --verify ]]; then
+  printf '%s\\n' '校验通过。未运行安装程序。'
+  exit 0
+fi
+if [[ $EUID -ne 0 ]]; then
+  printf '%s\\n' '请使用 sudo bash aaa-__VERSION__.sh 安装。' >&2
+  exit 1
+fi
+bash "$tmp/argosbx-hy2/install.sh" "$@"
+"""
+    installer.write_bytes(header.replace("__VERSION__", version).encode() +
+                          base64.encodebytes(archive.read_bytes()) +
+                          footer.replace("__DIGEST__", digest).replace("__VERSION__", version).encode())
+    checksum = hashlib.sha256(installer.read_bytes()).hexdigest()
+    installer.with_suffix(".sh.sha256").write_bytes(f"{checksum}  {installer.name}\n".encode())
 
 
 def build(output, repo=None):
@@ -48,7 +87,8 @@ def build(output, repo=None):
     with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=0) as out:
         out.write(buffer.getvalue())
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    (output / "SHA256SUMS").write_text(f"{digest}  {filename}\n", encoding="utf-8")
+    single_file(archive, digest, version)
+    (output / "SHA256SUMS").write_bytes(f"{digest}  {filename}\n".encode())
     if repo:
         url = f"https://github.com/{repo}/releases/download/v{version}/{filename}"
         quick = (ROOT / "quick.sh").read_text(encoding="utf-8")
@@ -76,7 +116,7 @@ def build(output, repo=None):
             f"# AAA v{version}\n\nDebian 13，amd64 / arm64。先设置专用灰云 A 记录并放行 TCP 80/443/8443、UDP 443。\n\n"
             f"```bash\n{command}\n```\n\n"
             "此命令中的 SHA-256 必须来自你信任的发布页面。不要把同时下载的未认证校验文件当作独立信任来源。\n"
-            "命令自动补齐 curl 和系统 CA。首次安装只询问域名；也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。自动启用 BBR，并仅在安全时设置 FQ。成功后输出双协议订阅及本地二维码。\n"
+            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。自动启用 BBR，并仅在安全时设置 FQ。成功后输出双协议订阅及本地二维码。\n"
             "此文档为构建产物；仅在该版本附件已发布且 SHA-256 与此处一致后使用远程命令。未发布时请从已审查源码执行 sudo bash install.sh。\n",
             encoding="utf-8")
     return archive, digest

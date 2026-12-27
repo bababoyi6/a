@@ -1,22 +1,22 @@
 {
   "schema": 1,
-  "checked_at": "2026-11-22",
-  "template_sing_box_min": "1.14.3",
+  "checked_at": "2026-12-27",
+  "template_sing_box_min": "1.14.11",
   "template_sing_box_max_exclusive": "1.15.0",
   "dependencies": {
     "sing-box": {
       "repository": "SagerNet/sing-box",
-      "version": "v1.14.4",
+      "version": "v1.14.11",
       "assets": {
         "amd64": {
-          "name": "sing-box-1.14.4-linux-amd64.tar.gz",
-          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-amd64.tar.gz",
-          "sha256": "699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968"
+          "name": "sing-box-1.14.11-linux-amd64.tar.gz",
+          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz",
+          "sha256": "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec"
         },
         "arm64": {
-          "name": "sing-box-1.14.4-linux-arm64.tar.gz",
-          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.4/sing-box-1.14.4-linux-arm64.tar.gz",
-          "sha256": "436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26"
+          "name": "sing-box-1.14.11-linux-arm64.tar.gz",
+          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-arm64.tar.gz",
+          "sha256": "ec4d676f4f92b6f75065eb9b8e5ea9a3f4181d0624ba1517b5bebd4409bf4182"
         }
       }
     },
@@ -38,17 +38,17 @@
     },
     "lego": {
       "repository": "go-acme/lego",
-      "version": "v5.5.2",
+      "version": "v5.10.3",
       "assets": {
         "amd64": {
-          "name": "lego_v5.5.2_linux_amd64.tar.gz",
-          "url": "https://github.com/go-acme/lego/releases/download/v5.5.2/lego_v5.5.2_linux_amd64.tar.gz",
-          "sha256": "2a35505089e7772c92e1e9ac144df91151ef2eca8568630db0ff91fca06d9bef"
+          "name": "lego_v5.10.3_linux_amd64.tar.gz",
+          "url": "https://github.com/go-acme/lego/releases/download/v5.10.3/lego_v5.10.3_linux_amd64.tar.gz",
+          "sha256": "7cc659e72831edb002a772269b8c23eddb258f620ab2b3406bda52ea3223aa24"
         },
         "arm64": {
-          "name": "lego_v5.5.2_linux_arm64.tar.gz",
-          "url": "https://github.com/go-acme/lego/releases/download/v5.5.2/lego_v5.5.2_linux_arm64.tar.gz",
-          "sha256": "15b14ec2ab14fde69cc8396eb0204c5ce4327e31a486953225a6059b26db3e8c"
+          "name": "lego_v5.10.3_linux_arm64.tar.gz",
+          "url": "https://github.com/go-acme/lego/releases/download/v5.10.3/lego_v5.10.3_linux_arm64.tar.gz",
+          "sha256": "0332bfe7917da3799c1d0e0cba9e4720bdcb757cd7bd2d25495580079be42999"
         }
       }
     }
@@ -56,17 +56,17 @@
   "validation": {
     "mihomo": {
       "repository": "MetaCubeX/mihomo",
-      "version": "v1.19.32",
+      "version": "v1.19.36",
       "assets": {
         "amd64": {
-          "name": "mihomo-linux-amd64-compatible-v1.19.32.gz",
-          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.32/mihomo-linux-amd64-compatible-v1.19.32.gz",
-          "sha256": "ba3ce607747a07f948fc35780e108a4a7c7f552a38b9bd4d115f313ebcb89c20"
+          "name": "mihomo-linux-amd64-compatible-v1.19.36.gz",
+          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-amd64-compatible-v1.19.36.gz",
+          "sha256": "fd5dffb1d8b3a9428fc63b42dc31c7620165cb46a76e0fe313eb1d41ef4d0f69"
         },
         "arm64": {
-          "name": "mihomo-linux-arm64-v1.19.32.gz",
-          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.32/mihomo-linux-arm64-v1.19.32.gz",
-          "sha256": "9dd862e28b46ff7d775f169cceebc28deccaa0a9e804237d421cd2571e0caba0"
+          "name": "mihomo-linux-arm64-v1.19.36.gz",
+          "url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.36/mihomo-linux-arm64-v1.19.36.gz",
+          "sha256": "8ded8c0519e8c10cecdc0e41f1317e798c47947f7337c91a562600ab3ce60925"
         }
       }
     }
