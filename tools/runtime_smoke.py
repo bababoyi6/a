@@ -95,7 +95,7 @@ def dns_fixture(server, root, ca):
             end = data.index(b"\x00", 12) + 5
             question = data[12:end]
             queries.append((self.path, question))
-            if self.path == "/primary" and b"fallback" in question:
+            if (self.path == "/primary" and b"fallback" in question) or b"both-down" in question:
                 self.send_error(503)
                 return
             answer = (b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + socket.inet_aton("127.0.0.1")
@@ -112,6 +112,8 @@ def dns_fixture(server, root, ca):
     context.load_cert_chain(root / "tls/fullchain.pem", root / "tls/key.pem")
     fixture.socket = context.wrap_socket(fixture.socket, server_side=True)
     for resolver in server["dns"]["servers"]:
+        if resolver["tag"] == "handshake-dns":
+            continue
         resolver.update(server="127.0.0.1", server_port=fixture.server_port, path="/" + resolver["tag"])
         resolver["tls"].update(server_name="node.example.com", certificate_path=ca.as_posix())
     threading.Thread(target=fixture.serve_forever, daemon=True).start()
@@ -156,19 +158,23 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
         server = model.server_config(node, root.as_posix())
         server["inbounds"][0]["listen_port"] = free_port()
         server["inbounds"][1]["listen_port"] = udp_port
-        for inbound in server["inbounds"]:
+        for inbound in server["inbounds"][:2]:
             inbound["listen"] = "::" if dual else "127.0.0.1"
-        server["inbounds"][0]["tls"]["reality"]["handshake"].update(server="127.0.0.1", server_port=tcp_port)
+        dns_port = free_port()
+        server["inbounds"][2]["listen_port"] = dns_port
+        server["dns"]["servers"][2]["server_port"] = dns_port
+        server["inbounds"][0]["tls"]["reality"]["handshake"].update(
+            server="127.0.0.1" if external else "handshake-fallback.test", server_port=tcp_port)
         server["inbounds"][1]["masquerade"]["directory"] = (root / "public").as_posix()
         # TEST FIXTURE ONLY: permit the local Caddy port to prove data transfer
         # without depending on an external network. Production has no such rule.
-        server["route"]["rules"].insert(1, {"ip_cidr": ["127.0.0.1/32"], "port": tcp_port,
+        server["route"]["rules"].insert(2, {"ip_cidr": ["127.0.0.1/32"], "port": tcp_port,
                                            "action": "route", "outbound": "direct"})
         if mihomo:
-            server["route"]["rules"].insert(1, {"ip_cidr": ["127.0.0.1/32"],
+            server["route"]["rules"].insert(2, {"ip_cidr": ["127.0.0.1/32"],
                                                "port": [probe_port, server["inbounds"][0]["listen_port"]],
                                                "action": "route", "outbound": "direct"})
-        server['route']['rules'].insert(1, {'ip_cidr': ['127.0.0.1/32'], 'port': echo_port,
+        server['route']['rules'].insert(2, {'ip_cidr': ['127.0.0.1/32'], 'port': echo_port,
                                            'action': 'route', 'outbound': 'direct'})
         vless_client = model.client_config(node)
         vless_client["inbounds"][0]["listen_port"] = vless_port
@@ -253,6 +259,9 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                     assert b"200 OK" in secure.recv(4096)
             print("Real VLESS REALITY Vision local data relay: PASS")
             if not external:
+                for path in ("/primary", "/secondary"):
+                    assert any(p == path and b"handshake-fallback" in q for p, q in queries)
+                print("REALITY handshake when the primary DoH returns 503: PASS")
                 for host in ("primary.test", "fallback.test"):
                     with socks(local_port, host, tcp_port) as raw:
                         with context.wrap_socket(raw, server_hostname="node.example.com") as secure:
@@ -260,8 +269,16 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                             assert b"200 OK" in secure.recv(4096)
                 assert any(p == "/primary" and b"primary" in q for p, q in queries)
                 assert not any(p == "/secondary" and b"primary" in q for p, q in queries)
-                assert any(p == "/secondary" and b"fallback" in q for p, q in queries)
+                assert any(p == "/secondary" and b"\x08fallback" in q for p, q in queries)
                 print("Real DoH primary and encrypted fallback: PASS")
+                try:
+                    with socks(local_port, "both-down.test", tcp_port) as raw:
+                        with context.wrap_socket(raw, server_hostname="node.example.com"):
+                            raise AssertionError("target reached with both resolvers offline")
+                except (ConnectionError, ssl.SSLEOFError):
+                    pass
+                assert {p for p, q in queries if b"both-down" in q} == {"/primary", "/secondary"}
+                print("Both encrypted DNS servers offline, request rejected: PASS")
             # Exercise real HY2 UDP relay via SOCKS5 UDP ASSOCIATE, not just TCP
             # over the QUIC transport. The echo exception exists only here.
             with socket.create_connection(('127.0.0.1', local_port), timeout=5) as control:

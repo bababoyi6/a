@@ -1,12 +1,13 @@
 """Run only in a disposable, empty network namespace. No connection to HE."""
 import argparse
 import json
+import socket
 from pathlib import Path
 import sys
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from argosbx import tunnel, manager
+from argosbx import tunnel, manager, model
 
 CONFIG = {"server4": "8.8.8.8", "client4": "9.9.9.9", "client6": "2606:4700:10::2",
           "server6": "2606:4700:10::1", "prefix": "2606:4700:11::/64"}
@@ -22,7 +23,20 @@ def lab(nft):
     state = {"uid": 0, "owner": "aaa-lab", "config": fixed}
     if nft:
         run([nft, "-f", "-"], input=manager.guard_rules(0, he=CONFIG))
-        print("nft dual-stack guard: PASS")
+        for port in (model.DNS_PORT, 53, model.DNS_PORT + 1):
+            with socket.socket() as server, socket.socket() as client:
+                server.bind((model.DNS_LOOP, port))
+                server.listen()
+                client.settimeout(2)
+                if port == model.DNS_PORT:
+                    client.connect(server.getsockname())
+                    conn, _ = server.accept()
+                    with conn:
+                        conn.sendall(b"ok")
+                        assert client.recv(2) == b"ok"
+                else:
+                    assert client.connect_ex(server.getsockname()) != 0
+        print("nft dual-stack guard, local resolver allowed and unrelated ports blocked: PASS")
     tunnel.preflight(run, fixed)
     # A virtual link exercises the real kernel route and address operations
     # when (as on WSL) there is no SIT driver. No external traffic is sent.

@@ -14,6 +14,8 @@ VLESS_HIGH_LOSS = "VLESS High Loss"
 HY2_RATE = "Hysteria2 Rate"
 HYSTERIA2 = "Hysteria2"
 AUTO = "自动选择"
+DNS_LOOP = "127.0.0.1"
+DNS_PORT = 17642
 # Explicitly includes multicast, CGNAT, documentation, mapped IPv4 and metadata.
 BLOCKED = [
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
@@ -145,15 +147,21 @@ def server_config(node, root=ROOT):
     rate = node.get("vless_udp_rate")
     bandwidth = ({"up_mbps": rate["down_mbps"], "down_mbps": rate["up_mbps"]} if rate
                  else {"ignore_client_bandwidth": True})
+    # sing-box 1.14 binds dialer lookups to a single transport. Feed only the
+    # handshake lookup back through the DNS rules so both DoH servers apply.
+    dns = encrypted_dns()
+    dns["servers"].append({"type": "tcp", "tag": "handshake-dns", "server": DNS_LOOP, "server_port": DNS_PORT})
     return {
         "log": {"level": "error", "timestamp": True},
-        "dns": encrypted_dns(),
+        "dns": dns,
         "inbounds": [{"type": "vless", "tag": "vless-in", "listen": listen, "listen_port": 443,
                       "tcp_fast_open": True,
                       "users": [{"name": "personal", "uuid": node["uuid"], "flow": "xtls-rprx-vision"}],
                       "tls": {"enabled": True, "server_name": "addons.mozilla.org",
                               "reality": {"enabled": True,
-                                          "handshake": {"server": "addons.mozilla.org", "server_port": 443},
+                                          "handshake": {"server": "addons.mozilla.org", "server_port": 443,
+                                                        "domain_resolver": {"server": "handshake-dns",
+                                                                            "strategy": "prefer_ipv6"}},
                                           "private_key": node["reality_private"],
                                           "short_id": [node["short_id"]]}}},
                      {"type": "hysteria2", "tag": "hy2-in", "listen": listen,
@@ -162,10 +170,13 @@ def server_config(node, root=ROOT):
                       "tls": {"enabled": True, "server_name": node["domain"],
                               "certificate_path": f"{root}/tls/fullchain.pem",
                               "key_path": f"{root}/tls/key.pem"},
-                      "masquerade": {"type": "file", "directory": "/var/lib/argosbx-hy2/public"}}],
+                      "masquerade": {"type": "file", "directory": "/var/lib/argosbx-hy2/public"}},
+                     {"type": "direct", "tag": "handshake-in", "listen": DNS_LOOP,
+                      "listen_port": DNS_PORT, "network": "tcp"}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default_domain_resolver": {"server": "primary", "strategy": "prefer_ipv6"},
-                  "rules": [{"action": "resolve", "strategy": "prefer_ipv6"},
+                  "rules": [{"inbound": ["handshake-in"], "action": "hijack-dns"},
+                            {"action": "resolve", "strategy": "prefer_ipv6"},
                             {"ip_is_private": True, "action": "reject"},
                             {"ip_cidr": BLOCKED, "action": "reject"}], "final": "direct"},
     }

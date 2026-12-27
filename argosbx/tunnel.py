@@ -65,6 +65,9 @@ def parse(text):
     text = text.translate(dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff\u2060")))
     if re.match(r"\s*(?:auto|iface)\s", text):
         return parse_debian(text)
+    if re.search(r"(?im)^\s*(?:auto|iface)\s+he-ipv6\b|/etc/network/interfaces", text) and not re.search(
+            r"(?i)\bRouted\s*/64\b", text):
+        raise ValueError("这是 Example Configurations 示例页。请点左上角 IPv6 Tunnel，找到 Routed /64 后全选复制。")
     # Browsers serialize the table as tabs, separate lines, or one long line.
     # Extract by label only. Never infer a delegated subnet from an endpoint.
     text = " ".join(text.replace("：", ":").split())
@@ -136,16 +139,23 @@ def read_block():
 
 def prompt(allow_prefix=False):
     print("\n免费 IPv6 · 直接回车跳过")
-    print("在 HE 的 IPv6 Tunnel 页全选复制，整页粘贴后回车，自动启用每日出口轮换。")
-    print("粘贴内容不回显。")
-    text = read_block()
-    if not text:
-        return None
-    if allow_prefix and re.fullmatch(r"[0-9a-fA-F:]+/64", text):
-        return {"prefix": text}
-    result = parse(text)
-    print("已识别 Routed /64，正在验证…" if "prefix" in result else "已识别固定 IPv6，正在验证…")
-    return result
+    print("点 HE 左上角 IPv6 Tunnel，看到 Routed /64 后全选复制，粘贴整页即可。")
+    print("粘贴内容不回显。若仍在等待，请按回车。")
+    while True:
+        text = read_block()
+        if not text:
+            return None
+        if allow_prefix and re.fullmatch(r"[0-9a-fA-F:]+/64", text):
+            return {"prefix": text}
+        try:
+            result = parse(text)
+        except ValueError as exc:
+            if not sys.stdin.isatty():
+                raise
+            print(f"{exc}\n请重新粘贴，或按回车跳过。")
+            continue
+        print("已识别 Routed /64，正在验证…" if "prefix" in result else "此示例只能启用固定 IPv6，不会轮换出口。")
+        return result
 
 
 def period(timestamp):
@@ -310,7 +320,7 @@ def update(run, state, save, rotate=False, timestamp=None):
         raise ValueError("启用轮换需要 HE 分配的 Routed /64。")
     ensure(run, state)
     old = state.get("address")
-    due = "prefix" in cfg and (rotate or not old or state.get("period") != period(now))
+    due = "prefix" in cfg and (rotate or not old or "pending" in state or state.get("period") != period(now))
     if "prefix" not in cfg:
         old = state["address"] = cfg["client6"]
         route(run, old)
@@ -320,7 +330,9 @@ def update(run, state, save, rotate=False, timestamp=None):
     else:
         route(run, cfg["client6"])
     if due:
-        address = state.setdefault("pending", candidate(cfg))
+        if "pending" not in state:
+            state["pending"] = candidate(cfg)
+        address = state["pending"]
         save(state)
         run(["ip", "-6", "addr", "replace", address + "/128", "dev", DEV, "nodad",
              "preferred_lft", "0", "valid_lft", "900"])
@@ -339,8 +351,12 @@ def update(run, state, save, rotate=False, timestamp=None):
         state.update(online=probe(run, old), checked=now)
     if state.get("retiring"):
         old = state["retiring"]
-        run(["ip", "-6", "addr", "change", old + "/128", "dev", DEV,
-             "preferred_lft", "0", "valid_lft", "86400"], check=False)
+        result = run(["ip", "-6", "addr", "change", old + "/128", "dev", DEV,
+                      "preferred_lft", "0", "valid_lft", "86400"], check=False)
+        if result.returncode:
+            assigned = json.loads(run(["ip", "-6", "-j", "addr", "show", "dev", DEV]).stdout)
+            if any(addr["local"] == old for d in assigned for addr in d["addr_info"]):
+                raise ValueError("旧出口尚未停用，已保留记录，稍后重试")
         state.pop("retiring")
     if not state["online"]:
         # Remove the dead default only in our private table. Source-bound probes

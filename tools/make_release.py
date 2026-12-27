@@ -116,7 +116,7 @@ def build(output, repo=None):
             f"# AAA v{version}\n\nDebian 13，amd64 / arm64。先设置专用灰云 A 记录并放行 TCP 80/443/8443、UDP 443。\n\n"
             f"```bash\n{command}\n```\n\n"
             "此命令中的 SHA-256 必须来自你信任的发布页面。不要把同时下载的未认证校验文件当作独立信任来源。\n"
-            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。自动启用 BBR，并仅在安全时设置 FQ。成功后输出双协议订阅及本地二维码。\n"
+            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。选择 HE 的 IPv6 Tunnel 标签页，确认含 Routed /64，整页复制粘贴即可启用轮换。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。内核支持时启用 BBR，并仅在安全时设置 FQ。成功后输出双协议订阅及本地二维码。\n"
             "此文档为构建产物；仅在该版本附件已发布且 SHA-256 与此处一致后使用远程命令。未发布时请从已审查源码执行 sudo bash install.sh。\n",
             encoding="utf-8")
     return archive, digest

@@ -61,6 +61,49 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(issue.call_args.args[0], pending)
         self.assertFalse((self.root / "pending.json").exists())
 
+    def test_http_challenge_detects_only_port_80(self):
+        for port, expected in (("8080/tcp", True), ("180", True), ("80", False), ("80/tcp", False)):
+            def mock_run(cmd, **kwargs):
+                return result(f"Status: active\n{port}  ALLOW  Anywhere\n" if cmd[:2] == ["ufw", "status"] else "")
+            with patch.object(manager, "run", side_effect=mock_run) as run, patch.object(manager.socket, "socket"), \
+                    patch.object(manager.shutil, "which", return_value="ufw"):
+                with manager.http_challenge():
+                    self.assertEqual(any(c.args[0][:3] == ["ufw", "allow", "80/tcp"]
+                                         for c in run.call_args_list), expected)
+                self.assertFalse(manager.read_json(self.root / "firewall.json", {}).get("http_challenge"))
+
+    def test_private_dns_port_conflict_fails_before_nft_change(self):
+        with patch.object(manager.socket, "socket") as socket, \
+                patch.object(manager, "probe_listener", side_effect=manager.Error("foreign service")), \
+                patch.object(manager, "run") as run:
+            socket.return_value.__enter__.return_value.bind.side_effect = OSError
+            with self.assertRaisesRegex(manager.Error, "DNS"):
+                manager.check_dns_port()
+            run.assert_not_called()
+
+    def test_repair_replaces_expired_certificate_before_activation(self):
+        save(self.stage / "node.json", self.node)
+        save(manager.STATE, {})
+        stage = self.root / "candidate"
+        with contextlib.ExitStack() as stack:
+            for name in ("preflight", "stage_engine_updates", "pending_engine_updates", "verify_firewall",
+                         "tune", "ingress", "set_units", "check_proxy_listeners", "probe_web", "enable_units"):
+                stack.enter_context(patch.object(manager, name))
+            stack.enter_context(patch.object(manager, "current", return_value=self.stage))
+            stack.enter_context(patch.object(manager, "copy_generation", return_value=stage))
+            stack.enter_context(patch.object(manager, "certificate_check", side_effect=manager.Error("expired")))
+            issue = stack.enter_context(patch.object(manager, "obtain_certificate", return_value=("new.crt", "new.key")))
+            write = stack.enter_context(patch.object(manager, "write_generation"))
+            activate = stack.enter_context(patch.object(manager, "activate"))
+            manager.repair()
+            self.assertEqual(write.call_args.args[2:4], ("new.crt", "new.key"))
+            activate.assert_called_once()
+            activate.reset_mock()
+            issue.side_effect = manager.Error("not issued")
+            with self.assertRaises(manager.Error):
+                manager.repair()
+            activate.assert_not_called()
+
     def test_existing_upgrade_updates_stale_generation_without_rotating(self):
         save(self.stage / "node.json", {**self.node, "name": "我的 HY2"})
         expected_server = model.server_config(self.node)

@@ -49,11 +49,11 @@ def lab(bins, delay, size, repeats):
         (root / "public/blob").write_bytes(payload)
         (root / "public/tiny").write_bytes(payload[:1024])
         server = model.server_config(node, root.as_posix())
-        for inbound in server["inbounds"]:
+        for inbound in server["inbounds"][:2]:
             inbound["listen"] = HOST
         server["inbounds"][0]["tls"]["reality"]["handshake"].update(server="127.0.0.1", server_port=8443)
         server["inbounds"][1]["masquerade"]["directory"] = str(root / "public")
-        server["route"]["rules"].insert(1, {"ip_cidr": ["127.0.0.1/32"], "port": 8443,
+        server["route"]["rules"].insert(2, {"ip_cidr": ["127.0.0.1/32"], "port": 8443,
                                            "action": "route", "outbound": "direct"})
         (root / "server.json").write_text(json.dumps(server))
         template = model.clash_config(node).replace('server: "node.example.com"', f'server: "{HOST}"')

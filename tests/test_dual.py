@@ -24,7 +24,9 @@ class DualTests(unittest.TestCase):
         node = self.node
         server = model.server_config(node)
         self.assertEqual([(x["type"], x["listen_port"]) for x in server["inbounds"]],
-                         [("vless", 443), ("hysteria2", 443)])
+                         [("vless", 443), ("hysteria2", 443), ("direct", model.DNS_PORT)])
+        self.assertEqual(server["inbounds"][2]["listen"], "127.0.0.1")
+        self.assertEqual(server["route"]["rules"][0], {"inbound": ["handshake-in"], "action": "hijack-dns"})
         self.assertEqual(server["inbounds"][0]["users"][0]["flow"], "xtls-rprx-vision")
         self.assertTrue(server["inbounds"][0]["tcp_fast_open"])
         self.assertNotIn("tcp_fast_open", server["inbounds"][1])
@@ -120,17 +122,21 @@ class DualTests(unittest.TestCase):
         self.assertIn(url, output.getvalue())
         self.assertEqual(command.call_args.kwargs["input"], url)
 
-    def test_bbr_requires_kernel_support(self):
+    def test_missing_bbr_preserves_tcp_and_does_not_abort_install(self):
         def fake_run(args, **kwargs):
             if args[:2] == ["sysctl", "-n"]:
-                return types.SimpleNamespace(stdout="cubic reno\n")
+                return types.SimpleNamespace(stdout="cubic reno\n" if args[2].endswith("available_congestion_control")
+                                             else "cubic\n", returncode=0)
             return types.SimpleNamespace(stdout="", returncode=1)
         config = MagicMock()
         config.is_symlink.return_value = False
         config.exists.return_value = False
-        with patch.object(network, "SYSCTL", config):
-            with self.assertRaisesRegex(ValueError, "不支持 BBR"):
-                network.enable(MagicMock(), fake_run, lambda *_: None, lambda *_: None)
+        with patch.object(network, "SYSCTL", config), patch.object(network, "load", side_effect=lambda p, d: d), \
+                patch.object(network, "interfaces", return_value=[]):
+            atomic = MagicMock()
+            result = network.enable(Path.cwd(), fake_run, lambda *_: None, atomic)
+            self.assertEqual(result["congestion"], "cubic")
+            atomic.assert_not_called()
 
     def test_bbr_fq_restore_only_owned_changes(self):
         state = {"congestion": "cubic", "kind": "fq_codel"}

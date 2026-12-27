@@ -37,7 +37,7 @@ APT_MARKER = "// Managed by ArgoSBX-HY2\n"
 APT_KEYS = ("APT::Periodic::Unattended-Upgrade", "APT::Periodic::Update-Package-Lists",
             "APT::Periodic::Download-Upgradeable-Packages")
 RENEW_WINDOW = 30 * 86400
-GUARD_POLICY_VERSION = 3
+GUARD_POLICY_VERSION = 4
 
 
 class Error(RuntimeError):
@@ -204,6 +204,7 @@ def preflight():
     if synced != "yes":
         raise Error("系统时间尚未同步；请先检查 timedatectl 的 NTP 状态")
     if not CURRENT.is_symlink():
+        check_dns_port()
         for kind, port in ((socket.SOCK_STREAM, 443), (socket.SOCK_DGRAM, 443),
                            (socket.SOCK_STREAM, 8443), (socket.SOCK_STREAM, 80)):
             with socket.socket(socket.AF_INET, kind) as sock:
@@ -412,7 +413,7 @@ def http_challenge(external=False):
             sock.bind(("0.0.0.0", 80))
         if not external and shutil.which("ufw"):
             status = run(["ufw", "status"], env={**os.environ, "LC_ALL": "C"}).stdout
-            if "Status: active" in status and not re.search(r"80(?:/tcp)?\s+ALLOW", status):
+            if "Status: active" in status and not re.search(r"(?m)^[ \t]*80(?:/tcp)?[ \t]+ALLOW\b", status):
                 owned = read_json(ETC / "firewall.json", {"ufw": []})
                 owned["http_challenge"] = True
                 save(ETC / "firewall.json", owned)
@@ -507,8 +508,12 @@ def validate_generation(stage, minimum_cert=86400):
     # Validate the files that will actually run, including copied update configs.
     # Only substitute current's file paths so checks read staged certificates.
     staged_server = read_json(stage / "server.json")
-    if [item.get("type") for item in staged_server.get("inbounds", [])] != ["vless", "hysteria2"]:
+    if [item.get("type") for item in staged_server.get("inbounds", [])] != ["vless", "hysteria2", "direct"]:
         raise Error("必须同时配置 VLESS 和 Hysteria2 入站")
+    expected = model.server_config(node)
+    if (staged_server["inbounds"][2] != expected["inbounds"][2]
+            or staged_server.get("dns") != expected["dns"] or staged_server.get("route") != expected["route"]):
+        raise Error("DNS 或路由保护配置异常，请运行 argosbx repair")
     tls = staged_server["inbounds"][1]["tls"]
     for field, filename in [("certificate_path", "fullchain.pem"), ("key_path", "key.pem")]:
         if tls.get(field) != f"{model.ROOT}/tls/{filename}":
@@ -601,6 +606,8 @@ def guard_rules(uid, resolvers=(), he=None):
     lines.append(f"meta skuid {uid} ct direction reply accept")
     # Business DNS uses authenticated DoH. Reject stray classic DNS on both families.
     lines.append(f"meta skuid {uid} meta l4proto {{ tcp, udp }} th dport 53 reject")
+    dns = f"ip daddr {model.DNS_LOOP} tcp dport {model.DNS_PORT}"
+    lines.extend([f'oifname "lo" meta skuid {uid} {dns} accept', f'{dns} reject'])
     v4 = ", ".join(x for x in model.BLOCKED if ":" not in x)
     v6 = ", ".join(x for x in model.BLOCKED if ":" in x)
     lines += [f"meta skuid {uid} ip daddr {{ {v4} }} reject",
@@ -609,14 +616,29 @@ def guard_rules(uid, resolvers=(), he=None):
     # paths used by the VLESS carrier and the HTTPS data check.
     lines += [f'oifname "lo" meta skuid {uid} meta nfproto ipv4 tcp dport {{ 443, 8443 }} accept',
               f'oifname "lo" meta skuid {uid} reject', "}"]
+    lines.extend(["chain dns_input { type filter hook input priority -5; policy accept;",
+                  f'iifname != "lo" {dns} drop', "}"])
     if he:
         lines.extend(tunnel.guard(he))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
 
+def check_dns_port():
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((model.DNS_LOOP, model.DNS_PORT))
+        except OSError:
+            try:
+                probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
+            except Error:
+                raise Error(f"本机 DNS 转发端口 {model.DNS_LOOP}:{model.DNS_PORT} 无法使用，未覆盖其他服务") from None
+
+
 def firewall():
     import pwd
+    check_dns_port()
     uid = pwd.getpwnam("argosbx-hy2").pw_uid
     existing = run(["nft", "list", "table", "inet", "argosbx_hy2"], check=False).returncode == 0
     owned = ETC / "firewall.json"
@@ -759,6 +781,9 @@ def probe(stage, public=False):
     probe_web(stage, public)
     probe_hy2()
     probe_vless()
+    # Recovery may temporarily restore the previous two-listener release.
+    if any(i.get("tag") == "handshake-in" for i in read_json(stage / "server.json").get("inbounds", [])):
+        probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
     verify_firewall()
 
 
@@ -800,7 +825,7 @@ def proxy_probe(stage, target_ip=None, protocol="hy2", check_private=True):
                            ["https://example.com/", "https://www.cloudflare.com/cdn-cgi/trace"])
                 connect = ["--connect-to", f'{node["domain"]}:8443:{target_ip}:8443'] if target_ip else []
                 for target in targets:
-                    response = run(["curl", "--fail", "--silent", "--show-error", "--max-time", "12",
+                    response = run(["curl", "-q", "--fail", "--silent", "--show-error", "--max-time", "12",
                                     "--proxy", proxy, "--noproxy", "", *connect, "--output", "/dev/null", target],
                                    check=False, timeout=15)
                     if response.returncode == 0:
@@ -809,7 +834,7 @@ def proxy_probe(stage, target_ip=None, protocol="hy2", check_private=True):
                     raise Error(protocol + " 实际 HTTPS 转发失败；检查节点、DNS 与外网连通性")
                 private_targets = ("http://127.0.0.1:443/", "http://169.254.169.254/", "http://10.0.0.1/")
                 for url in private_targets if check_private else ():
-                    result = run(["curl", "--silent", "--max-time", "3", "--proxy", proxy,
+                    result = run(["curl", "-q", "--silent", "--max-time", "3", "--proxy", proxy,
                                   "--noproxy", "", "--output", "/dev/null", url], check=False, timeout=5)
                     # Clients may optimistically acknowledge SOCKS before the
                     # remote denial; curl then reports empty/reset data (52/56).
@@ -914,6 +939,8 @@ def cleanup_generations():
 def tune():
     result = network.enable(ETC, run, save, atomic)
     print("已检查网络参数。详细信息可在 aaa 的更多管理中查看。")
+    if result["congestion"] != "bbr":
+        print("当前内核未启用 BBR，继续使用现有 TCP 拥塞控制。", file=sys.stderr)
     if not result["udp_buffers_ok"]:
         print("UDP 缓冲区目标未完全生效；保留宿主机限制或管理员设置。", file=sys.stderr)
     return result
@@ -1163,7 +1190,7 @@ def rollback():
         raise Error("请通过 IPv6 管理更改隧道，不能跨隧道配置回滚")
     if pending_engine_updates(stage):
         raise Error("上一版依赖低于本版安全基线，已保留当前版本")
-    if not current_exports(stage, newnode):
+    if not current_exports(stage, newnode) or read_json(stage / "server.json") != model.server_config(newnode):
         original = stage
         stage = copy_generation(original)
         write_generation(stage, newnode, original / "tls/fullchain.pem", original / "tls/key.pem",
@@ -1230,11 +1257,18 @@ def repair(force=()):
     state = read_json(STATE)
     stage = copy_generation(old)
     stage_engine_updates(stage, pending_engine_updates(old))
-    write_generation(stage, read_json(old / "node.json"), old / "tls/fullchain.pem", old / "tls/key.pem", read_json(old / "ua.json", []))
+    node = read_json(old / "node.json")
+    cert, key = old / "tls/fullchain.pem", old / "tls/key.pem"
     try:
         verify_firewall()
     except Error:
         firewall()
+    try:
+        certificate_check(cert, key, node["domain"])
+    except (Error, OSError):
+        cert, key = obtain_certificate(node, stage / "bin/lego", state.get("email", ""),
+                                       state.get("challenge", "http"), state.get("firewall_external", False))
+    write_generation(stage, node, cert, key, read_json(old / "ua.json", []))
     tune()
     ingress(state.get("firewall_external", False))
     changed = set_units()
@@ -1355,6 +1389,7 @@ def local_public_ip():
 def check_proxy_listeners():
     probe_vless()
     probe_hy2()
+    probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
 
 
 def check_web_listener():

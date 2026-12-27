@@ -116,6 +116,8 @@ finish_install() {
   /usr/local/bin/argosbx subscription
 }
 if [[ ! -e "$base/app-transaction.json" && -L "$base/current" &&
+      -x /usr/local/bin/aaa && ! -L /usr/local/bin/aaa &&
+      -L /etc/argosbx-hy2/current &&
       $(readlink -f -- "$base/current") == "$app" && -x /usr/local/bin/argosbx ]]; then
   AAA_SETUP=1 /usr/local/bin/argosbx install "$@"
   finish_install "$@"

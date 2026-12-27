@@ -235,20 +235,20 @@ def enable(etc, run, save, atomic):
     if "bbr" not in available:
         run(["modprobe", "tcp_bbr"], check=False)
         available = run(["sysctl", "-n", "net.ipv4.tcp_available_congestion_control"]).stdout.split()
-    if "bbr" not in available:
-        raise ValueError("内核不支持 BBR；无法达到完整性能目标")
     before = run(["sysctl", "-n", KEY]).stdout.strip()
     record = load(owned, {})
-    if before != "bbr":
+    if before != "bbr" and "bbr" in available:
         if not record:
             record = {"before": before, "after": "bbr"}
             save(owned, record)
+        run(["sysctl", "-w", KEY + "=bbr"], check=False)
+    if record:
         existing = SYSCTL.read_text() if SYSCTL.exists() else MARKER
         lines = [line for line in existing.splitlines(keepends=True) if line.split("=", 1)[0].strip() != KEY]
-        atomic(SYSCTL, "".join(lines) + KEY + " = bbr\n", 0o644)
-        run(["sysctl", "-w", KEY + "=bbr"])
-    if run(["sysctl", "-n", KEY]).stdout.strip() != "bbr":
-        raise ValueError("BBR 未实际启用")
+        if run(["sysctl", "-n", KEY]).stdout.strip() == "bbr":
+            lines.insert(1, KEY + " = bbr\n")
+        if "".join(lines) != existing:
+            atomic(SYSCTL, "".join(lines), 0o644)
     udp = enable_udp(etc, run, save, atomic)
     tcp = enable_tcp(etc, run, save, atomic)
     records = load(qstate, [])

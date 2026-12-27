@@ -238,10 +238,15 @@ class ReleaseTests(unittest.TestCase):
                              config.count("    type: url-test") + 1)
             for gen in model.server_config, model.client_config:
                 servers = gen(node)["dns"]["servers"]
+                if gen is model.server_config:
+                    self.assertEqual(servers.pop(), {"type": "tcp", "tag": "handshake-dns",
+                                                     "server": "127.0.0.1", "server_port": model.DNS_PORT})
                 self.assertEqual([x["type"] for x in servers], ["https", "https"])
                 self.assertTrue(all(x["tls"]["enabled"] for x in servers))
         guard = manager.guard_rules(1234, he=self.cfg)
         self.assertIn("th dport 53 reject", guard)
+        self.assertIn(f'meta skuid 1234 ip daddr 127.0.0.1 tcp dport {model.DNS_PORT} accept', guard)
+        self.assertIn(f'ip daddr 127.0.0.1 tcp dport {model.DNS_PORT} reject', guard)
         self.assertIn('iifname "aaa-he" drop', guard)
         self.assertNotIn("policy drop", guard)
 
@@ -294,6 +299,42 @@ class ReleaseTests(unittest.TestCase):
             self.assertTrue(state["online"])
             self.assertEqual(state["address"], old)
             self.assertNotEqual(state["pending"], old)
+
+    def test_retry_manual_rotation_within_same_day(self):
+        old = "2606:4700:11::9"
+        state = {"config": self.cfg, "address": old, "period": tunnel.period(100)}
+        def run(*args, **kwargs):
+            return SimpleNamespace(returncode=0)
+        with patch.object(tunnel, "ensure"), patch.object(tunnel, "probe", side_effect=[False, True, True]):
+            self.assertFalse(tunnel.update(run, state, lambda _: None, rotate=True, timestamp=100))
+            pending = state["pending"]
+            self.assertTrue(tunnel.update(run, state, lambda _: None, timestamp=500))
+            self.assertEqual(state["address"], pending)
+            self.assertNotIn("pending", state)
+
+    def test_failed_deprecation_retries_without_another_rotation(self):
+        state = {"config": self.cfg, "address": "2606:4700:11::8", "retiring": "2606:4700:11::9",
+                 "period": tunnel.period(100)}
+        def run(cmd, **kwargs):
+            if "show" in cmd:
+                return SimpleNamespace(stdout=json.dumps([{"addr_info": [{"local": state["retiring"]}]}]))
+            return SimpleNamespace(returncode=int("change" in cmd))
+        with patch.object(tunnel, "ensure"), patch.object(tunnel, "probe", return_value=True):
+            with self.assertRaisesRegex(ValueError, "旧出口"):
+                tunnel.update(run, state, lambda _: None, timestamp=200)
+            self.assertIn("retiring", state)
+            self.assertTrue(tunnel.update(lambda *a, **kw: SimpleNamespace(returncode=0),
+                                          state, lambda _: None, timestamp=700))
+            self.assertNotIn("retiring", state)
+
+    def test_wrong_he_tab_can_repaste_in_same_session(self):
+        wrong = "Example Configurations\nPaste the following into /etc/network/interfaces:\n" + DEBIAN
+        output = io.StringIO()
+        with patch.object(tunnel, "read_block", side_effect=[wrong, PAGE]), \
+                patch.object(sys.stdin, "isatty", return_value=True), contextlib.redirect_stdout(output):
+            self.assertEqual(tunnel.prompt(), self.cfg)
+        self.assertIn("左上角 IPv6 Tunnel", output.getvalue())
+        self.assertNotIn(self.cfg["client4"], output.getvalue())
 
     def test_foreign_tunnel_is_preserved(self):
         state = {"config": self.cfg, "owner": "owned", "uid": 50}
