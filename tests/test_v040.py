@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import call, patch
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+from ipaddress import IPv6Address, IPv6Network
 
 from argosbx import console, manager, model, tunnel
 from test_dual import PRIVATE, PUBLIC
@@ -81,7 +82,6 @@ class ReleaseTests(unittest.TestCase):
     def test_he_entire_page_formats_and_footer(self):
         for page in (PAGE, " ".join(PAGE.split()), PAGE.replace(": ", ":\t").replace("\n", "\r\n"),
                      PAGE.replace(": ", ":\n\n"), PAGE.replace(" ", "\xa0").replace("::2", ":\u200b:2"),
-                     PAGE.replace("Assign /48", "2606:4700:ab::/48"),
                      PAGE.replace("Routed /64:", "Routed /64：").replace("::/64", ":0:0:0:0:0/64")):
             stream, output = io.StringIO(page), io.StringIO()
             with patch("sys.stdin", stream), contextlib.redirect_stdout(output):
@@ -217,9 +217,10 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(model.subscription(dual), model.subscription(self.node))
         self.assertEqual(model.caddy_config(dual), model.caddy_config(self.node))
         exported = model.exports(dual)
-        for name in ("VLESS", "Hysteria2"):
-            self.assertIn('proxies: ["' + name + ' 6", "' + name + ' 4"]', exported["clash.yaml"])
+        names = ["VLESS REALITY · IPv6", "Hysteria2 · IPv6", "VLESS REALITY · IPv4", "Hysteria2 · IPv4"]
+        self.assertIn('proxies: ' + json.dumps(["自动选择", *names], ensure_ascii=False), exported["clash.yaml"])
         links = base64.b64decode(exported["shadowrocket.txt"]).decode().splitlines()
+        self.assertEqual([unquote(urlsplit(s).fragment) for s in links], names)
         self.assertEqual([urlsplit(s).hostname for s in links], [self.cfg["client6"]] * 2 + ["node.example.com"] * 2)
         self.assertNotIn(self.cfg["prefix"], str(exported))
         self.assertNotIn("Fast Open", str(exported))
@@ -227,7 +228,7 @@ class ReleaseTests(unittest.TestCase):
     def test_dns_and_fail_closed(self):
         for node in (self.node, {**self.node, "he": self.cfg}):
             config = model.clash_config(node)
-            self.assertIn('proxies: ["自动选择", "VLESS", "Hysteria2"]', config)
+            self.assertIn('proxies: ["自动选择", "VLESS REALITY · IPv', config)
             self.assertIn("strict-route: true", config)
             self.assertIn("dns-hijack:", config)
             self.assertIn("fake-ip-range6:", config)
@@ -335,6 +336,53 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(tunnel.prompt(), self.cfg)
         self.assertIn("左上角 IPv6 Tunnel", output.getvalue())
         self.assertNotIn(self.cfg["client4"], output.getvalue())
+
+    def test_routed48_and_reserved_addresses(self):
+        wide = "2606:4700:ab::/48"
+        for suffix in ("", " [X]", "[X]", "\n[X]"):
+            page = PAGE.replace("Assign /48", wide + suffix)
+            self.assertEqual(tunnel.parse(page), {**self.cfg, "prefix48": wide})
+        for value in ("2606:4700:10::/48", "2606:4700:11::/48", "fd00:1:2::/48", "bad", "2606:4700:ab::/64",
+                      "2606:4700:ab:1::/48", wide + " Routed /48: " + wide):
+            with self.assertRaises(ValueError):
+                tunnel.parse(PAGE.replace("Assign /48", value))
+        with self.assertRaisesRegex(ValueError, "密钥"):
+            tunnel.parse("Example Update URL: https://example.net/nic/update")
+        with patch.object(tunnel, "read_block", side_effect=[DEBIAN, page]), \
+                patch.object(sys.stdin, "isatty", return_value=True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(tunnel.prompt()["prefix48"], wide)
+
+    def test_upgrade64_to48_exactly_once(self):
+        wide = "2606:4700:ab::/48"
+        state = {"config": self.cfg, "address": "2606:4700:11::9", "period": tunnel.period(100)}
+        run = lambda *a, **kw: SimpleNamespace(returncode=0, stdout="[]")
+        self.assertTrue(tunnel.add_prefix(run, state, self.cfg["prefix"], wide))
+        self.assertNotIn("prefix48", state["config"])
+        with patch.object(tunnel, "ensure"), patch.object(tunnel, "probe", return_value=True):
+            def update(at):
+                self.assertTrue(tunnel.update(run, state, lambda s: None, timestamp=at))
+                return IPv6Address(state["address"])
+            first = update(100)
+            self.assertIn(first, IPv6Network(wide))
+            self.assertFalse(tunnel.add_prefix(run, state, self.cfg["prefix"], wide))
+            self.assertEqual(update(500), first)
+            second = update(86400)
+            self.assertNotEqual(int(first) >> 64, int(second) >> 64)
+            self.assertIn(second, IPv6Network(wide))
+            self.assertIn("/48", tunnel.exit_mode(state))
+            with self.assertRaises(ValueError):
+                tunnel.add_prefix(run, state, self.cfg["prefix"], "2606:4700:ac::/48")
+
+    def test_wide_failure_uses_verified_64_then_returns_to_48(self):
+        cfg = {**self.cfg, "prefix48": "2606:4700:ab::/48"}
+        state = {"config": cfg}
+        run = lambda *a, **kw: SimpleNamespace(returncode=0)
+        with patch.object(tunnel, "ensure"), patch.object(tunnel, "probe", side_effect=[False, True, True]):
+            self.assertTrue(tunnel.update(run, state, lambda _: None, timestamp=100))
+            self.assertIn(IPv6Address(state["address"]), IPv6Network(cfg["prefix"]))
+            self.assertIn("备用", tunnel.exit_mode(state))
+            self.assertTrue(tunnel.update(run, state, lambda _: None, timestamp=86400))
+            self.assertIn(IPv6Address(state["address"]), IPv6Network(cfg["prefix48"]))
 
     def test_foreign_tunnel_is_preserved(self):
         state = {"config": self.cfg, "owner": "owned", "uid": 50}

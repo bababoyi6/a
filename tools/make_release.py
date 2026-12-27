@@ -47,6 +47,12 @@ if [[ $EUID -ne 0 ]]; then
   printf '%s\\n' '请使用 sudo bash aaa-__VERSION__.sh 安装。' >&2
   exit 1
 fi
+if [[ ${1:-} == --download-only ]]; then
+  dir=$(mktemp -d /root/aaa.XXXXXXXX)
+  install -m 700 -- "$0" "$dir/aaa-__VERSION__.sh"
+  printf '安装包已保存，未安装节点。稍后可运行 bash %s/aaa-__VERSION__.sh\\n' "$dir"
+  exit 0
+fi
 bash "$tmp/argosbx-hy2/install.sh" "$@"
 """
     installer.write_bytes(header.replace("__VERSION__", version).encode() +
@@ -109,14 +115,15 @@ def build(output, repo=None):
                    'for n in 1 2 3 4; do apt-get -o Acquire::Retries=3 update -qq && break; ((n<4)) || exit 1; sleep 5; done; '
                    'apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 install -y --no-install-recommends curl ca-certificates; fi; '
                    'f=$(mktemp); cleanup(){ rm -f -- "$f"; }; trap cleanup EXIT; '
-                   f'curl -q -fsSL --proto =https --retry 3 --connect-timeout 15 --max-time 300 {url.rsplit("/", 1)[0]}/{script} -o "$f"; '
+                   f'get(){{ curl -q -fsSL --proto =https --retry 2 --retry-all-errors --connect-timeout 12 --max-time 120 "$@" {url.rsplit("/", 1)[0]}/{script} -o "$f"; }}; get || get -4; '
                    f'echo "{checksum}  $f" | sha256sum -c -; bash "$f" "$@"' + "' --")
         (output / "README.md").write_bytes(f"```bash\n{command}\n```\n".encode())
         (output / "INSTALL.md").write_text(
             f"# AAA v{version}\n\nDebian 13，amd64 / arm64。先设置专用灰云 A 记录并放行 TCP 80/443/8443、UDP 443。\n\n"
             f"```bash\n{command}\n```\n\n"
+            f"仅下载并保存安装包可以复制下面这一条。重装系统会清空本机文件，如需保留请事先备份到其他设备。\n\n```bash\n{command} --download-only\n```\n\n"
             "此命令中的 SHA-256 必须来自你信任的发布页面。不要把同时下载的未认证校验文件当作独立信任来源。\n"
-            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。选择 HE 的 IPv6 Tunnel 标签页，确认含 Routed /64，整页复制粘贴即可启用轮换。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。新装使用本机 TLS 握手，升级保留旧节点。内核支持时启用 BBR，不更换内核。成功后输出双协议订阅及本地二维码。\n"
+            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。选择 HE 的 IPv6 Tunnel 标签页，整页复制粘贴即可启用每日轮换。有 Routed /48 时优先用它，验证不通过时尝试 Routed /64。无需 Update Key。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。新装使用本机 TLS 握手，升级保留旧节点。内核支持时启用 BBR，不更换内核。成功后输出双协议订阅及本地二维码。\n"
             "此文档为构建产物；仅在该版本附件已发布且 SHA-256 与此处一致后使用远程命令。未发布时请从已审查源码执行 sudo bash install.sh。\n",
             encoding="utf-8")
     return archive, digest

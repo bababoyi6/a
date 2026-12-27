@@ -2,8 +2,8 @@
 # Fetch a fixed AAA release over HTTPS and authenticate it before execution.
 set -Eeuo pipefail
 umask 077
-archive_url='https://github.com/bababoyi6/a/releases/download/v0.4.4/argosbx-hy2-v0.4.4.tar.gz'
-archive_sha256='a7f8abddbbc5f66f96df75d52c95a0c964e91e5e6acbca20fbc4c984d4cbe338'
+archive_url='https://github.com/bababoyi6/a/releases/download/v0.4.5/argosbx-hy2-v0.4.5.tar.gz'
+archive_sha256='485fff11f2f6ba2b36bd850386b4b442d8ee71f9813a75f15532a74acef69203'
 if [[ ! "$archive_url" =~ ^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/releases/download/ ]] ||
    [[ ! "$archive_sha256" =~ ^[0-9a-f]{64}$ ]]; then
   printf '%s\n' '远程安装入口尚未发布。请从已审查的源码目录运行 sudo bash install.sh。' >&2

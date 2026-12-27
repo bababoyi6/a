@@ -1,5 +1,6 @@
 """Official release selection, digest verification and safe binary extraction."""
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -63,7 +64,10 @@ def fetch(url, destination=None):
                 if not response.url.startswith("https://"):
                     raise ReleaseError("拒绝不安全的重定向")
                 limit = (8 if destination is None else 256) * 1024 * 1024
-                if int(response.headers.get("Content-Length", "0")) > limit:
+                length = response.headers.get("Content-Length")
+                if length is not None and (not length.isdecimal() or len(length) > 12):
+                    raise ReleaseError("下载响应长度无效")
+                if length is not None and int(length) > limit:
                     raise ReleaseError("下载超过大小限制")
                 started, size = time.monotonic(), 0
                 def chunks():
@@ -76,6 +80,8 @@ def fetch(url, destination=None):
                         if size > limit or time.monotonic() - started > 180:
                             raise ReleaseError("下载超过大小或时间限制")
                         if not block:
+                            if length is not None and size != int(length):
+                                raise OSError("下载不完整")
                             return
                         yield block
                 if destination is None:
@@ -92,7 +98,7 @@ def fetch(url, destination=None):
                     os.fsync(out.fileno())
                 partial.replace(destination)
                 return destination
-        except (OSError, urllib.error.URLError) as exc:
+        except (OSError, urllib.error.URLError, http.client.IncompleteRead) as exc:
             error = exc
             if attempt < 2:
                 time.sleep(2 ** attempt)

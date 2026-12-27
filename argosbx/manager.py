@@ -1712,20 +1712,17 @@ def configure_he(args):
                 raise Error("粘贴的页面与已配置隧道不一致，已保留原配置。")
             if "prefix" not in details:
                 raise Error("已有固定入口。请粘贴含 Routed /64 的 IPv6 Tunnel 全页。")
-            if "prefix" in active:
-                if ipaddress.IPv6Network(details["prefix"]) != ipaddress.IPv6Network(active["prefix"]):
-                    raise Error("Routed /64 与已有配置不一致，未改动。")
+            verify_firewall()
+            if not tunnel.add_prefix(run, state, details["prefix"], details.get("prefix48")):
                 maintain_he(old, force=True)
                 print("此隧道已启用每日轮换，无需重复配置。")
                 return
-        if "prefix" not in active:
-            if not details:
-                raise Error("请在 IPv6 管理中粘贴 HE 的 IPv6 Tunnel 全页。")
-            verify_firewall()
-            tunnel.add_prefix(run, state, details["prefix"])
             save(path, state)
+        elif "prefix" not in active:
+            raise Error("请在 IPv6 管理中粘贴 HE 的 IPv6 Tunnel 全页。")
         maintain_he(old, force=True, rotate=True)
-        print("已验证并更换 IPv6 出口，每天北京时间 04:00 后自动轮换。订阅地址不变。")
+        mode = tunnel.exit_mode(read_json(path))
+        print(f"已验证并更换 IPv6 出口（{mode}），每天北京时间 04:00 后检查。入口和订阅不变。")
         return
     if args.mode == "off":
         if not state:
@@ -1760,7 +1757,7 @@ def configure_he(args):
         if not JOURNAL.exists() and current() == old:
             release_he(state)
         raise
-    mode = "每天北京时间 04:00 后自动轮换出口" if "prefix" in cfg else "固定出口，可在 IPv6 管理中启用轮换"
+    mode = tunnel.exit_mode(state)
     print(f"IPv6 已连通（{mode}）。已导入的设备请刷新原订阅。")
 
 
@@ -1782,10 +1779,7 @@ def summary():
         online = (he.get("online") and 0 <= time.time() - he.get("checked", 0) < 600
                   and info and "UP" in info.get("flags", ()) and tunnel.owned(info, he))
         if online:
-            mode = "固定出口"
-            if "prefix" in tunnel.routing_config(he):
-                mode = "轮换待重试" if he.get("pending") else "每日更换出口"
-            print("  IPv6    HE 正常 · " + mode)
+            print("  IPv6    HE 正常 · " + tunnel.exit_mode(he))
         else:
             print("  IPv6    待恢复 · 保留 IPv4 代理")
     else:
@@ -1897,6 +1891,8 @@ def main(argv=None):
             state = read_json(ETC / "he.json")
             rotating = state and "prefix" in tunnel.routing_config(state)
             if args.mode == "offer" and (not sys.stdin.isatty() or rotating):
+                if sys.stdin.isatty() and rotating and "prefix48" not in tunnel.routing_config(state):
+                    print("已启用 /64 轮换。如新分配了 /48，请在 aaa → 更多管理 → IPv6 管理中重新粘贴整页。")
                 return 0
             if args.mode != "rotate" or (state and not rotating):
                 args.owner = state["owner"] if state else None

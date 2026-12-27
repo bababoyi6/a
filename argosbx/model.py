@@ -122,20 +122,31 @@ def reality_name(node):
     return node["domain"] if node.get("local_reality") else "addons.mozilla.org"
 
 
-def vless_uri(node):
+def node_label(protocol, family):
+    name = "VLESS REALITY" if protocol == VLESS else protocol
+    return f"{name} · IPv{family}"
+
+
+def endpoint(node, family):
+    if family == 6:
+        return f'[{node["he"]["client6"]}]'
+    return node.get("endpoint_ip", node["domain"])
+
+
+def vless_uri(node, family=4):
     validate_node(node)
-    return (f'vless://{node["uuid"]}@{node.get("endpoint_ip", node["domain"])}:443?encryption=none&security=reality'
+    return (f'vless://{node["uuid"]}@{endpoint(node, family)}:443?encryption=none&security=reality'
             f'&sni={reality_name(node)}&fp=chrome&pbk={node["reality_public"]}'
             f'&sid={node["short_id"]}&flow=xtls-rprx-vision&type=tcp&packetEncoding=xudp'
-            f'#{VLESS}')
+            f'#{quote(node_label(VLESS, family))}')
 
 
-def uri(node):
+def uri(node, family=4):
     validate_node(node)
     obfs = ("&obfs=salamander&obfs-password=" + quote(node["obfs_password"], safe="")
             if node.get("obfs") == "salamander" else "")
-    return (f'hysteria2://{quote(node["password"], safe="")}@{node.get("endpoint_ip", node["domain"])}:443/'
-            f'?sni={node["domain"]}&insecure=0{obfs}#{HYSTERIA2}')
+    return (f'hysteria2://{quote(node["password"], safe="")}@{endpoint(node, family)}:443/'
+            f'?sni={node["domain"]}&insecure=0{obfs}#{quote(node_label(HYSTERIA2, family))}')
 
 
 def encrypted_dns():
@@ -277,24 +288,26 @@ def clash_config(node):
     lazy: true
 '''
 
-    choices = [AUTO, VLESS, HYSTERIA2]
+    v4, h4 = node_label(VLESS, 4), node_label(HYSTERIA2, 4)
     if node.get("he"):
-        # Keep the two user-facing protocol choices. Each can survive a dead IPv6 path.
-        v6 = q(node["he"]["client6"])
-        proxies = vless_proxy("VLESS 6", address=v6) + hy2_proxy("Hysteria2 6", address=v6)
-        proxies += vless_proxy("VLESS 4") + hy2_proxy("Hysteria2 4")
-        groups = (group("IPv6", "VLESS 6", "Hysteria2 6", compare=True, hidden=True)
-                  + group("IPv4", "VLESS 4", "Hysteria2 4", compare=True, hidden=True)
-                  + group(AUTO, "IPv6", "IPv4")
-                  + group(VLESS, "VLESS 6", "VLESS 4", hidden=True)
-                  + group(HYSTERIA2, "Hysteria2 6", "Hysteria2 4", hidden=True))
+        # Family labels describe the fixed ingress. Egress is chosen per destination.
+        v6, h6 = node_label(VLESS, 6), node_label(HYSTERIA2, 6)
+        address = q(node["he"]["client6"])
+        proxies = vless_proxy(v6, address=address) + hy2_proxy(h6, address=address)
+        proxies += vless_proxy(v4) + hy2_proxy(h4)
+        groups = (group("IPv6", v6, h6, compare=True, hidden=True)
+                  + group("IPv4", v4, h4, compare=True, hidden=True)
+                  + group(AUTO, "IPv6", "IPv4"))
+        choices = [AUTO, v6, h6, v4, h4]
     else:
-        proxies = vless_proxy(VLESS) + hy2_proxy(HYSTERIA2)
-        groups = group(AUTO, VLESS, HYSTERIA2, compare=True)
+        proxies = vless_proxy(v4) + hy2_proxy(h4)
+        groups = group(AUTO, v4, h4, compare=True)
+        choices = [AUTO, v4, h4]
     if rate := node.get("vless_udp_rate"):
         proxies += hy2_proxy(HY2_RATE, f'    up: {rate["up_mbps"]}\n    down: {rate["down_mbps"]}\n')
         proxies += vless_proxy(VLESS_UDP, f"    dialer-proxy: {q(HY2_RATE)}\n")
-        groups += group(VLESS_HIGH_LOSS, VLESS_UDP, VLESS, hidden=True)
+        fallbacks = [v6, v4] if node.get("he") else [v4]
+        groups += group(VLESS_HIGH_LOSS, VLESS_UDP, *fallbacks, hidden=True)
     return f'''# ArgoSBX-HY2 — Mihomo; local mixed proxy at 127.0.0.1:7890
 mixed-port: 7890
 allow-lan: false
@@ -344,11 +357,8 @@ def format_page(node):
 
 def exports(node):
     validate_node(node)
-    links = [vless_uri(node), uri(node)]
-    if node.get("he"):
-        for index, link in enumerate(links.copy()):
-            start, end = link.split("@", 1)
-            links.insert(index, f'{start}@[{node["he"]["client6"]}]:443?' + end.split("?", 1)[1] + "%20IPv6")
+    families = (6, 4) if node.get("he") else (4,)
+    links = [build(node, family) for family in families for build in (vless_uri, uri)]
     return {"clash.yaml": clash_config(node),
             "shadowrocket.txt": base64.b64encode(("\n".join(links) + "\n").encode()).decode() + "\n",
             "singbox.json": json.dumps(client_config(node), ensure_ascii=False, indent=2) + "\n",

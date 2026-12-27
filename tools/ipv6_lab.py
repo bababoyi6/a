@@ -79,6 +79,17 @@ def lab(nft):
         assert not run(["ip", "-6", "route", "show", "table", tunnel.TABLE], check=False).stdout.strip()
         probe.return_value = True
         assert update(88400)
+        wide = "2606:4700:ab::/48"
+        assert tunnel.add_prefix(run, state, CONFIG["prefix"], wide)
+        assert update(88700) and current()["prefsrc"] == state["address"]
+        first = state["address"]
+        assert first.startswith("2606:4700:ab:")
+        assert update(89000) and current()["prefsrc"] == first
+        assert update(175000) and current()["prefsrc"] == state["address"]
+        assert int(tunnel.ipaddress.IPv6Address(first)) >> 64 != int(tunnel.ipaddress.IPv6Address(state["address"])) >> 64
+        probe.side_effect = [False, True]
+        assert update(261400) and current()["prefsrc"].startswith("2606:4700:11:")
+        print("Live /64 to /48 upgrade, daily subnet changes and /64 fallback: PASS")
         tunnel.stop(run, state)
         assert not tunnel.link(run)
         assert tunnel.TABLE not in run(["ip", "-6", "rule", "show"]).stdout

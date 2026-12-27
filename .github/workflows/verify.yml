@@ -28,6 +28,9 @@ jobs:
           line=$(sed -n '2p' /release/README.md | sed -E 's|--proto =https|--proto =file|;s@https://github.com/[^ ]+@file:///tmp/payload@')
           bash -c "$line --verify"
           test -s /etc/ssl/certs/ca-certificates.crt
+          bash -c "$line --download-only"
+          cmp payload /root/aaa.*/aaa-*.sh
+          test ! -e /opt/argosbx-hy2
           echo '# modified' >>payload
           if bash -c "$line --verify"; then exit 1; fi
           tar xzf /release/argosbx-hy2-*.tar.gz

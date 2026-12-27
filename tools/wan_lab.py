@@ -89,6 +89,7 @@ def lab(bins, delay, size, repeats):
             for i in range(repeats):
                 for case in (list(cases) if i % 2 == 0 else reversed(cases)):
                     name, extra = cases[case]
+                    name = model.node_label(name, 4)
                     config = template.replace(f'  - name: "{name}"\n', f'  - name: "{name}"\n' + extra)
                     config += f"rules:\n  - MATCH,{name}\n  - MATCH,REJECT\n"
                     (root / "config.yaml").write_text(config)

@@ -36,6 +36,25 @@ class MaintenanceTests(unittest.TestCase):
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
 
+    def test_truncated_component_retried_before_cache_replace(self):
+        url = "https://example.com/file"
+        def response(content):
+            data = io.BytesIO(content)
+            data.url = url
+            data.headers = {"Content-Length": "4"}
+            return data
+        archive = self.root / "archive"
+        archive.write_bytes(b"original")
+        with patch.object(manager.releases.time, "sleep"), patch.object(manager.releases.urllib.request, "urlopen") as fetch:
+            fetch.side_effect = [response(b"no") for _ in range(3)]
+            with self.assertRaises(manager.releases.ReleaseError):
+                manager.releases.fetch(url, archive)
+            self.assertEqual(archive.read_bytes(), b"original")
+            self.assertFalse(list(self.root.glob(".download-*")))
+            fetch.side_effect = [response(b"x"), response(b"full")]
+            manager.releases.fetch(url, archive)
+            self.assertEqual(archive.read_bytes(), b"full")
+
     def test_new_install_obfs_and_pending_credentials(self):
         args = types.SimpleNamespace(obfs="salamander", domain=self.node["domain"], email="", server_ip=None,
                                      firewall_external=False, arch="amd64")

@@ -7,7 +7,7 @@ from pathlib import Path
 import types
 import unittest
 from unittest.mock import MagicMock, patch
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from argosbx import manager, model, network
 
@@ -65,12 +65,12 @@ class DualTests(unittest.TestCase):
         self.assertEqual([link.split(":", 1)[0] for link in links], ["vless", "hysteria2"])
         self.assertIn(node["uuid"], links[0])
         self.assertIn(node["password"], links[1])
-        self.assertEqual([link.rsplit("#", 1)[1] for link in links], ["VLESS", "Hysteria2"])
+        self.assertEqual([unquote(urlsplit(link).fragment) for link in links], ["VLESS REALITY · IPv4", "Hysteria2 · IPv4"])
         self.assertEqual([x["type"] for x in json.loads(exports["singbox.json"])["outbounds"]],
                          ["vless", "hysteria2"])
         self.assertIn("packet-encoding: xudp", exports["clash.yaml"])
-        self.assertIn('proxies: ["VLESS", "Hysteria2"]', exports["clash.yaml"])
-        self.assertIn('proxies: ["自动选择", "VLESS", "Hysteria2"]', exports["clash.yaml"])
+        self.assertIn('proxies: ["VLESS REALITY · IPv4", "Hysteria2 · IPv4"]', exports["clash.yaml"])
+        self.assertIn('proxies: ["自动选择", "VLESS REALITY · IPv4", "Hysteria2 · IPv4"]', exports["clash.yaml"])
         self.assertEqual(exports["clash.yaml"].count('    tfo: true\n'), 1)
         self.assertIn('name: "自动选择"\n    type: url-test', exports["clash.yaml"])
         self.assertIn("tolerance: 150", exports["clash.yaml"])
@@ -120,8 +120,8 @@ class DualTests(unittest.TestCase):
         self.assertNotIn("up_mbps", outbounds[model.HYSTERIA2])
         config = model.clash_config(node)
         self.assertIn('dialer-proxy: "Hysteria2 Rate"', config)
-        self.assertIn('proxies: ["VLESS over UDP", "VLESS"]', config)
-        self.assertIn('proxies: ["VLESS", "Hysteria2"]', config)
+        self.assertIn('proxies: ["VLESS over UDP", "VLESS REALITY · IPv4"]', config)
+        self.assertIn('proxies: ["VLESS REALITY · IPv4", "Hysteria2 · IPv4"]', config)
         self.assertEqual(model.exports(node)["shadowrocket.txt"],
                          model.exports({**self.node, "endpoint_ip": "1.1.1.1"})["shadowrocket.txt"])
         with self.assertRaises(ValueError):

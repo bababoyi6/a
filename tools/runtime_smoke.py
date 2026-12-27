@@ -413,8 +413,8 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                 unavailable = free_port(socket.SOCK_DGRAM)
                 if dual:
                     ports = [reality_port, udp_port, free_port(), unavailable, unavailable, free_port()]
-                    mihomo_request("v6-vless", ports, "VLESS 6")
-                    mihomo_request("v6-hy2", ports, "Hysteria2 6")
+                    mihomo_request("v6-vless", ports, model.node_label(model.VLESS, 6))
+                    mihomo_request("v6-hy2", ports, model.node_label(model.HYSTERIA2, 6))
                     print("Mihomo IPv6 VLESS + HY2 loopback: PASS")
                 mihomo_request("hy2-fallback", [free_port(), udp_port, udp_port, reality_port], "PROXY")
                 mihomo_request("both-offline", [free_port(), unavailable, unavailable, free_port()], "PROXY",
