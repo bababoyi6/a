@@ -18,11 +18,12 @@ def lab(nft):
         raise RuntimeError("must run in an isolated network namespace")
     if {i["ifname"] for i in json.loads(run(["ip", "-j", "link"]).stdout)} - {"lo", "sit0", "ip6tnl0", "tunl0"}:
         raise RuntimeError("requires a fresh network namespace")
-    state = {"uid": 0, "owner": "aaa-lab", "config": CONFIG}
+    fixed = {k: v for k, v in CONFIG.items() if k != "prefix"}
+    state = {"uid": 0, "owner": "aaa-lab", "config": fixed}
     if nft:
         run([nft, "-f", "-"], input=manager.guard_rules(0, he=CONFIG))
         print("nft dual-stack guard: PASS")
-    tunnel.preflight(run, CONFIG)
+    tunnel.preflight(run, fixed)
     # A virtual link exercises the real kernel route and address operations
     # when (as on WSL) there is no SIT driver. No external traffic is sent.
     simulated = run(["ip", "tunnel", "add", tunnel.DEV, "mode", "sit", "local", CONFIG["client4"],
@@ -44,7 +45,11 @@ def lab(nft):
         def update(when):
             return tunnel.update(run, state, lambda _: None, timestamp=when)
 
-        assert update(1000)
+        assert update(500) and current()["prefsrc"] == fixed["client6"]
+        assert update(750) and current()["prefsrc"] == fixed["client6"]
+        tunnel.add_prefix(run, state, CONFIG["prefix"])
+        assert update(1000) and current()["prefsrc"] != fixed["client6"]
+        print("Fixed HE endpoint and optional rotation upgrade: PASS")
         old = state["address"]
         assert current()["prefsrc"] == old
         assert update(1300) and state["address"] == old
@@ -54,6 +59,7 @@ def lab(nft):
         assert update(87700) and state["address"] != old and current()["prefsrc"] == state["address"]
         addresses = json.loads(run(["ip", "-6", "-j", "addr", "show", "dev", tunnel.DEV]).stdout)[0]["addr_info"]
         assert any(a["local"] == old and a["preferred_life_time"] == 0 for a in addresses)
+        assert any(a["local"] == fixed["client6"] and a["preferred_life_time"] > 86400 for a in addresses)
         probe.return_value = False
         assert not update(88000) and not state["online"]
         assert not run(["ip", "-6", "route", "show", "table", tunnel.TABLE], check=False).stdout.strip()

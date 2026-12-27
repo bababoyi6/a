@@ -35,10 +35,13 @@ def draw(title, items, back, summary=False):
 
 
 def ipv6():
-    choice = draw("IPv6 管理", ("配置 HE 隧道", "立即更换出口", "关闭 HE 隧道"), "返回")
+    path = Path("/etc/argosbx-hy2/he.json")
+    state = json.loads(path.read_text()) if path.exists() else {}
+    fixed = bool(state) and "prefix" not in state["config"] and "routed" not in state
+    choice = draw("IPv6 管理", ("配置 HE 隧道", "启用每日轮换" if fixed else "立即更换出口", "关闭 HE 隧道"), "返回")
     if choice == "1":
         call("he", "setup")
-    elif choice == "2" and ask("网站可能要求重新登录。", "更换"):
+    elif choice == "2" and (fixed or ask("网站可能要求重新登录。", "更换")):
         call("he", "rotate")
     elif choice == "3" and ask("将移除本项目的隧道，保留 IPv4 代理。", "关闭"):
         call("he", "off")

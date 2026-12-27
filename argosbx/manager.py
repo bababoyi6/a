@@ -1619,7 +1619,8 @@ def maintain_he(stage, force=False, rotate=False):
         raise Error("隧道登记与当前节点不一致，请检查 HE 配置")
     now_ts = time.time()
     if (not force and 0 <= now_ts - state.get("checked", 0) < 240
-            and (state.get("period") == tunnel.period(now_ts) or state.get("pending"))):
+            and ("prefix" not in tunnel.routing_config(state)
+                 or state.get("period") == tunnel.period(now_ts) or state.get("pending"))):
         info = tunnel.link(run)
         if info and "UP" in info.get("flags", ()) and tunnel.owned(info, state):
             return
@@ -1641,10 +1642,16 @@ def configure_he(args):
     node = read_json(old / "node.json")
     state = read_json(path)
     if args.mode == "rotate":
-        if not node.get("he"):
+        if not state or not node.get("he") or state["config"] != node["he"]:
             raise Error("请先在 IPv6 管理中配置 HE")
+        if "prefix" not in tunnel.routing_config(state):
+            if not getattr(args, "prefix", None) or args.owner != state["owner"]:
+                raise Error("请在 IPv6 管理中启用每日轮换。")
+            verify_firewall()
+            tunnel.add_prefix(run, state, args.prefix)
+            save(path, state)
         maintain_he(old, force=True, rotate=True)
-        print("已验证并更换 IPv6 出口。订阅地址不变。")
+        print("已验证并更换 IPv6 出口，每天北京时间 04:00 后自动轮换。订阅地址不变。")
         return
     if args.mode == "off":
         if not state:
@@ -1678,7 +1685,8 @@ def configure_he(args):
         if not JOURNAL.exists() and current() == old:
             release_he(state)
         raise
-    print("HE 出口已通过 HTTPS 验证。每天北京时间 04:00 后自动更换，已导入的设备请刷新原订阅。")
+    mode = "每天北京时间 04:00 后自动轮换出口" if "prefix" in cfg else "固定出口，可在 IPv6 管理中启用轮换"
+    print(f"IPv6 已连通（{mode}）。已导入的设备请刷新原订阅。")
 
 
 def summary():
@@ -1698,7 +1706,13 @@ def summary():
         info = tunnel.link(run)
         online = (he.get("online") and 0 <= time.time() - he.get("checked", 0) < 600
                   and info and "UP" in info.get("flags", ()) and tunnel.owned(info, he))
-        print("  IPv6    " + ("HE 正常 · 每日更换出口" if online else "待恢复 · 保留 IPv4 代理"))
+        if online:
+            mode = "固定出口"
+            if "prefix" in tunnel.routing_config(he):
+                mode = "轮换待重试" if he.get("pending") else "每日更换出口"
+            print("  IPv6    HE 正常 · " + mode)
+        else:
+            print("  IPv6    待恢复 · 保留 IPv4 代理")
     else:
         print("  IPv6    未配置 HE · 可在更多管理中启用")
     cert = run(["openssl", "x509", "-in", stage / "tls/fullchain.pem", "-checkend", "1209600", "-noout"], check=False)
@@ -1810,6 +1824,13 @@ def main(argv=None):
             args.details = tunnel.prompt()
             if not args.details:
                 return 0
+        if args.command == "he" and args.mode == "rotate":
+            state = read_json(ETC / "he.json")
+            if state and "prefix" not in tunnel.routing_config(state):
+                args.owner = state["owner"]
+                args.prefix = input("粘贴同一条隧道的 Routed /64 地址启用每日轮换，回车取消 > ").strip()
+                if not args.prefix:
+                    return 0
         if args.command == "netdiag":
             print(json.dumps(network.diagnostics(run, args.seconds), ensure_ascii=False, indent=2))
             return 0

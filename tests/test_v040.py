@@ -21,6 +21,15 @@ Routed IPv6 Prefixes
 Routed /64: 2606:4700:11::/64
 """
 
+DEBIAN = """auto he-ipv6
+iface he-ipv6 inet6 v4tunnel
+        address 2606:4700:10::2
+        netmask 64
+        endpoint 8.8.8.8
+        local 9.9.9.9
+        ttl 255
+        gateway 2606:4700:10::1"""
+
 
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
@@ -36,6 +45,50 @@ class ReleaseTests(unittest.TestCase):
                     DETAILS.replace("8.8.8.8", "224.0.0.1")):
             with self.assertRaises(ValueError):
                 tunnel.parse(bad)
+
+    def test_single_paste_debian_or_details_no_confirmation(self):
+        fixed = {k: v for k, v in self.cfg.items() if k != "prefix"}
+        for block, expected in [(DEBIAN, fixed), (DEBIAN.replace("        ", "\t"), fixed),
+                                ("\033[200~" + DEBIAN + "\n\033[201~", fixed),
+                                ("\033[200~" + DEBIAN + "\033[201~", fixed), (DETAILS, self.cfg)]:
+            lines = block.splitlines()
+            with patch("builtins.input", side_effect=lines) as get, contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(tunnel.prompt(), expected)
+                self.assertEqual(get.call_count, len(lines))
+        self.assertEqual(model.exports({**self.node, "he": fixed}), model.exports({**self.node, "he": self.cfg}))
+        self.assertEqual([p[0] for p in tunnel.policy(fixed, 1000)], [17639, 17641])
+
+    def test_debian_rejects_extra_commands_malformed_or_duplicate_stanzas(self):
+        for bad in (DEBIAN + "\npost-up echo unsafe", DEBIAN + "\n" + DEBIAN,
+                    DEBIAN.replace("ttl 255", "ttl 0"), DEBIAN.replace("netmask 64", "netmask 48"),
+                    DEBIAN.replace("8.8.8.8", "localhost"), DEBIAN.replace("::1", "::2"),
+                    DEBIAN.replace("local 9.9.9.9", "local 9.9.9.9\nlocal 8.8.4.4"),
+                    DEBIAN.split("gateway")[0], DEBIAN + "; echo unsafe"):
+            with self.assertRaises(ValueError):
+                tunnel.parse(bad)
+
+    def test_fixed_egress_then_opt_in_never_retires_client(self):
+        cfg = tunnel.parse(DEBIAN)
+        state = {"config": cfg}
+        calls = []
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            return SimpleNamespace(stdout="[]")
+        with patch.object(tunnel, "ensure"), patch.object(tunnel, "probe", return_value=True), \
+                patch.object(tunnel, "candidate", wraps=tunnel.candidate) as candidate:
+            for when in (10, 90000):
+                self.assertTrue(tunnel.update(run, state, lambda s: None, timestamp=when))
+                self.assertEqual(state["address"], cfg["client6"])
+            candidate.assert_not_called()
+            with self.assertRaises(ValueError):
+                tunnel.update(run, state, lambda s: None, rotate=True)
+            with self.assertRaises(ValueError):
+                tunnel.add_prefix(run, state, "2606:4700:10::/64")
+            tunnel.add_prefix(run, state, self.cfg["prefix"])
+            self.assertTrue(tunnel.update(run, state, lambda s: None, rotate=True))
+            self.assertNotEqual(state["address"], cfg["client6"])
+            self.assertFalse(any("change" in cmd for cmd in calls))
+            self.assertNotIn("prefix", cfg)
 
     def test_subscription_is_single_and_rotation_is_independent(self):
         dual = {**self.node, "he": self.cfg}

@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import subprocess
+import sys
 import time
 
 DEV = "aaa-he"
@@ -16,23 +17,50 @@ LABELS = {"server4": r"Server IPv4(?: Address)?", "client4": r"Client IPv4(?: Ad
 
 def validate(config):
     try:
-        if not isinstance(config, dict) or set(config) != set(LABELS) or not all(isinstance(v, str) for v in config.values()):
+        if (not isinstance(config, dict) or set(config) not in (set(LABELS), set(LABELS) - {"prefix"})
+                or not all(isinstance(v, str) for v in config.values())):
             raise ValueError
         remote, local = (ipaddress.IPv4Address(config[k]) for k in ("server4", "client4"))
         peer, client = (ipaddress.IPv6Address(config[k]) for k in ("server6", "client6"))
-        net = ipaddress.IPv6Network(config["prefix"])
-        if (not all(ip in ipaddress.IPv6Network("2000::/3") for ip in (peer, client, net.network_address))
+        if (not all(ip in ipaddress.IPv6Network("2000::/3") for ip in (peer, client))
                 or remote == local or any(not ip.is_global or ip.is_multicast for ip in (remote, local, peer, client))
-                or net.prefixlen != 64 or not net.is_global or net.is_multicast or client in net
                 or peer == client or int(peer) >> 64 != int(client) >> 64
                 or any("%" in value for value in config.values())):
             raise ValueError
+        if "prefix" in config:
+            net = ipaddress.IPv6Network(config["prefix"])
+            if (net.prefixlen != 64 or not net.is_global or client in net
+                    or net.network_address not in ipaddress.IPv6Network("2000::/3")):
+                raise ValueError
     except (ValueError, TypeError, KeyError):
-        raise ValueError("HE 参数不完整或地址不匹配。请复制同一条隧道的端点和独立的 Routed /64。") from None
+        raise ValueError("HE 地址不匹配，请重新复制同一条隧道的完整配置。") from None
     return config
 
 
+def parse_debian(text):
+    # Parse data only. Never source interfaces files or execute network hooks.
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    error = "请只复制 HE 的 Debian/Ubuntu 示例框，从 auto 到 gateway 的完整内容。"
+    if (len(lines) < 2 or lines[0] != ["auto", "he-ipv6"]
+            or lines[1] != ["iface", "he-ipv6", "inet6", "v4tunnel"]):
+        raise ValueError(error)
+    fields = {}
+    for parts in lines[2:]:
+        if len(parts) != 2 or parts[0] in fields:
+            raise ValueError(error)
+        fields[parts[0]] = parts[1]
+    if (set(fields) != {"address", "netmask", "endpoint", "local", "ttl", "gateway"}
+            or fields["netmask"] != "64" or not re.fullmatch(r"[0-9]{1,3}", fields["ttl"])
+            or not 1 <= int(fields["ttl"]) <= 255):
+        raise ValueError(error)
+    # The point-to-point /64 is not a delegated prefix.
+    return validate({"client6": fields["address"].removesuffix("/64"), "server6": fields["gateway"],
+                     "server4": fields["endpoint"], "client4": fields["local"]})
+
+
 def parse(text):
+    if re.search(r"(?m)^[ \t]*(?:auto|iface)\s", text):
+        return parse_debian(text)
     values = {}
     for key, label in LABELS.items():
         matches = re.findall(r"(?im)^[ \t]*" + label + r"(?:\s*:\s*|\s+)([0-9a-f.:/]+)(?=\s|$)", text)
@@ -45,21 +73,47 @@ def parse(text):
     return validate(values)
 
 
-def prompt():
-    print("\n可选 · 免费 IPv6  ·  回车跳过，稍后可在 aaa → 更多管理 中配置")
-    print("请粘贴 HE 的 Tunnel Details（四个端点地址和 Routed /64）。")
-    print("不要粘贴密码或 Update Key。粘贴后单独输入 0 并回车结束。")
+def read_block():
+    # Bracketed paste keeps the whole clipboard together, even with blank lines.
+    tty = sys.stdin.isatty() and sys.stdout.isatty()
+    if tty:
+        print("\033[?2004h", end="", flush=True)
     lines = []
-    for _ in range(100):
-        line = input().strip()
-        if line == "0" or (not line and not lines):
-            break
-        lines.append(line)
-    if not lines:
+    bracketed = False
+    try:
+        while True:
+            try:
+                line = input().strip()
+            except EOFError:
+                break
+            if not lines and line.startswith("\033[200~"):
+                bracketed = True
+                line = line.removeprefix("\033[200~")
+            end = bracketed and line.endswith("\033[201~")
+            if end:
+                line = line.removesuffix("\033[201~")
+            if not bracketed and (not line or line == "0"):
+                break
+            if len(lines) >= 100 or len(line) > 1024:
+                raise ValueError("内容太长，请只粘贴一个 HE 示例框。")
+            lines.append(line)
+            if end or (not bracketed and re.match(r"(?i)^(gateway\s+|Routed\s*/64\b.*[0-9a-f:]+/64\b)", line)):
+                break
+    finally:
+        if tty:
+            print("\033[?2004l", end="", flush=True)
+    return "\n".join(lines).strip()
+
+
+def prompt():
+    print("\n免费 IPv6 · 直接回车跳过")
+    print("HE → Example Configurations → Debian/Ubuntu，复制框内整段，粘贴后回车即可。")
+    text = read_block()
+    if not text:
         return None
-    result = parse("\n".join(lines))
-    print("已识别隧道。将测试 IPv6，成功后启用固定入口和每日出口轮换。")
-    return result if input("输入 1 启用，回车取消 > ").strip() == "1" else None
+    result = parse(text)
+    print("已识别 HE 隧道，正在测试 IPv6…")
+    return result
 
 
 def period(timestamp):
@@ -70,6 +124,26 @@ def period(timestamp):
 
 def candidate(config):
     return str(ipaddress.IPv6Network(config["prefix"]).network_address + secrets.randbelow(2**64 - 2) + 2)
+
+
+def routing_config(state):
+    # A prefix supplied after setup only affects source routing. Keep the
+    # registered endpoints, subscriptions and firewall identity unchanged.
+    cfg = state["config"]
+    if "routed" in state:
+        return validate({**cfg, "prefix": state["routed"]})
+    return cfg
+
+
+def add_prefix(run, state, value):
+    cfg = validate({**state["config"], "prefix": value})
+    net = ipaddress.IPv6Network(cfg["prefix"])
+    assigned = json.loads(run(["ip", "-j", "-6", "address", "show"]).stdout)
+    if any(ipaddress.IPv6Address(a["local"]) in net for dev in assigned for a in dev["addr_info"]):
+        raise ValueError("此地址段已经在使用，保留原配置。")
+    if any(row.get("priority") == 17640 for row in json.loads(run(["ip", "-6", "-j", "rule", "show"]).stdout)):
+        raise ValueError("IPv6 策略路由编号冲突，已保留原配置")
+    state["routed"] = str(net)
 
 
 def guard(config):
@@ -89,13 +163,15 @@ def guard(config):
 
 
 def policy(config, uid):
-    return [(17639, "from", config["client6"]), (17640, "from", config["prefix"]),
-            (17641, "uidrange", f"{uid}-{uid}")]
+    rules = [(17639, "from", config["client6"])]
+    if "prefix" in config:
+        rules.append((17640, "from", config["prefix"]))
+    return rules + [(17641, "uidrange", f"{uid}-{uid}")]
 
 
 def rules(run, state, remove=False):
     current = json.loads(run(["ip", "-6", "-j", "rule", "show"]).stdout)
-    wanted = policy(state["config"], state["uid"])
+    wanted = policy(routing_config(state), state["uid"])
     for priority, kind, value in wanted:
         rows = [row for row in current if row.get("priority") == priority]
         if rows:
@@ -135,8 +211,9 @@ def preflight(run, config):
     if run(["ip", "-6", "route", "show", "table", TABLE], check=False).stdout.strip():
         raise ValueError("IPv6 路由表已被占用")
     assigned = json.loads(run(["ip", "-j", "-6", "address", "show"]).stdout)
-    prefix = ipaddress.IPv6Network(config["prefix"])
-    if any(a["local"] == config["client6"] or ipaddress.IPv6Address(a["local"]) in prefix
+    prefix = ipaddress.IPv6Network(config["prefix"]) if "prefix" in config else ()
+    if any(ipaddress.IPv6Address(a["local"]) == ipaddress.IPv6Address(config["client6"])
+           or ipaddress.IPv6Address(a["local"]) in prefix
            for dev in assigned for a in dev["addr_info"]):
         raise ValueError("此 HE 地址已经在使用，未改动现有隧道")
 
@@ -196,11 +273,16 @@ def route(run, address):
 def update(run, state, save, rotate=False, timestamp=None):
     """Journal the candidate before adding it. Most checks only test the live source."""
     now = time.time() if timestamp is None else timestamp
-    cfg = state["config"]
+    cfg = routing_config(state)
+    if rotate and "prefix" not in cfg:
+        raise ValueError("启用轮换需要 HE 分配的 Routed /64。")
     ensure(run, state)
     old = state.get("address")
-    due = rotate or not old or state.get("period") != period(now)
-    if old:
+    due = "prefix" in cfg and (rotate or not old or state.get("period") != period(now))
+    if "prefix" not in cfg:
+        old = state["address"] = cfg["client6"]
+        route(run, old)
+    elif old:
         run(["ip", "-6", "addr", "replace", old + "/128", "dev", DEV, "nodad"])
         route(run, old)
     else:
@@ -216,7 +298,7 @@ def update(run, state, save, rotate=False, timestamp=None):
             route(run, address)
             state.update(address=address, period=period(now), online=True, checked=now)
             state.pop("pending")
-            if old:
+            if old and old != cfg["client6"]:
                 state["retiring"] = old
             save(state)
         else:
