@@ -54,6 +54,7 @@ bash "$tmp/argosbx-hy2/install.sh" "$@"
                           footer.replace("__DIGEST__", digest).replace("__VERSION__", version).encode())
     checksum = hashlib.sha256(installer.read_bytes()).hexdigest()
     installer.with_suffix(".sh.sha256").write_bytes(f"{checksum}  {installer.name}\n".encode())
+    return installer.name, checksum
 
 
 def build(output, repo=None):
@@ -87,7 +88,7 @@ def build(output, repo=None):
     with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=0) as out:
         out.write(buffer.getvalue())
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    single_file(archive, digest, version)
+    script, checksum = single_file(archive, digest, version)
     (output / "SHA256SUMS").write_bytes(f"{digest}  {filename}\n".encode())
     if repo:
         url = f"https://github.com/{repo}/releases/download/v{version}/{filename}"
@@ -97,26 +98,25 @@ def build(output, repo=None):
             if replaced != 1:
                 raise ValueError(f"quick.sh must contain one {name} pin")
         (output / "quick.sh").write_bytes(quick.encode("utf-8"))
-        # Download the whole fixed archive, authenticate it before extracting/executing.
-        # All variables are internal constants or validated repo/version, never secrets.
-        command = ("bash -c 'set -euo pipefail; "
-                   'as_root() { if [ "$(id -u)" -eq 0 ]; then "$@"; else sudo "$@"; fi; }; '
-                   'if ! command -v curl >/dev/null || [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then '
-                   'as_root apt-get update -qq; '
-                   'as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl; fi; '
-                   't=$(mktemp -d); '
-                   'cleanup() { rm -rf -- "$t"; }; trap cleanup EXIT; '
-                   f'curl --proto =https --proto-redir =https --tlsv1.2 -fL --retry 3 '
-                   f'--connect-timeout 15 --max-time 300 --retry-max-time 900 "{url}" -o "$t/release.tar.gz"; '
-                   f'echo "{digest}  $t/release.tar.gz" | sha256sum -c -; '
-                   'tar -xzf "$t/release.tar.gz" -C "$t"; '
-                   '(cd "$t/argosbx-hy2" && sha256sum -c MANIFEST.sha256); '
-                   'as_root bash "$t/argosbx-hy2/install.sh" "$@"' + "' --")
+        # A single pinned payload. Run the whole bootstrap under one identity,
+        # preserving the interactive terminal and all optional installer arguments.
+        command = ("bash -c 'set -eu; "
+                   'if ((EUID)); then exec sudo bash -c "$BASH_EXECUTION_STRING" -- "$@"; fi; '
+                   'export PATH=/usr/sbin:/usr/bin:/sbin:/bin; . /etc/os-release; '
+                   '[[ $ID:$VERSION_ID == debian:13 ]] || { echo "需要 Debian 13"; exit 1; }; '
+                   'if ! command -v curl >/dev/null || [[ ! -s /etc/ssl/certs/ca-certificates.crt ]]; then '
+                   'export DEBIAN_FRONTEND=noninteractive; '
+                   'for n in 1 2 3 4; do apt-get -o Acquire::Retries=3 update -qq && break; ((n<4)) || exit 1; sleep 5; done; '
+                   'apt-get -o DPkg::Lock::Timeout=120 -o Acquire::Retries=3 install -y --no-install-recommends curl ca-certificates; fi; '
+                   'f=$(mktemp); cleanup(){ rm -f -- "$f"; }; trap cleanup EXIT; '
+                   f'curl -q -fsSL --proto =https --retry 3 --connect-timeout 15 --max-time 300 {url.rsplit("/", 1)[0]}/{script} -o "$f"; '
+                   f'echo "{checksum}  $f" | sha256sum -c -; bash "$f" "$@"' + "' --")
+        (output / "README.md").write_bytes(f"```bash\n{command}\n```\n".encode())
         (output / "INSTALL.md").write_text(
             f"# AAA v{version}\n\nDebian 13，amd64 / arm64。先设置专用灰云 A 记录并放行 TCP 80/443/8443、UDP 443。\n\n"
             f"```bash\n{command}\n```\n\n"
             "此命令中的 SHA-256 必须来自你信任的发布页面。不要把同时下载的未认证校验文件当作独立信任来源。\n"
-            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。选择 HE 的 IPv6 Tunnel 标签页，确认含 Routed /64，整页复制粘贴即可启用轮换。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。内核支持时启用 BBR，并仅在安全时设置 FQ。成功后输出双协议订阅及本地二维码。\n"
+            "命令自动补齐 curl 和系统 CA。首次安装询问域名和可跳过的 HE 隧道信息。选择 HE 的 IPv6 Tunnel 标签页，确认含 Routed /64，整页复制粘贴即可启用轮换。也可在命令末尾追加 `--domain 你的域名` 无人值守安装。默认 HTTP-01 无需 API Token。新装使用本机 TLS 握手，升级保留旧节点。内核支持时启用 BBR，不更换内核。成功后输出双协议订阅及本地二维码。\n"
             "此文档为构建产物；仅在该版本附件已发布且 SHA-256 与此处一致后使用远程命令。未发布时请从已审查源码执行 sudo bash install.sh。\n",
             encoding="utf-8")
     return archive, digest

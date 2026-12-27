@@ -7,6 +7,42 @@ permissions:
   contents: read
 
 jobs:
+  fresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Bootstrap without curl, CA roots or Python
+        run: |
+          python3 tools/make_release.py --repo bababoyi6/a
+          cmp README.md dist/README.md
+          cmp quick.sh dist/quick.sh
+          docker run --rm -i -v "$PWD/dist:/release:ro" debian:13-slim bash -eus <<'CHECK'
+          test ! -s /etc/ssl/certs/ca-certificates.crt
+          if command -v curl || command -v python3; then exit 1; fi
+          cd /tmp
+          cp /release/aaa-*.sh payload
+          # Only the download endpoint differs from production before publication.
+          line=$(sed -n '2p' /release/README.md | sed -E 's|--proto =https|--proto =file|;s@https://github.com/[^ ]+@file:///tmp/payload@')
+          bash -c "$line --verify"
+          test -s /etc/ssl/certs/ca-certificates.crt
+          echo '# modified' >>payload
+          if bash -c "$line --verify"; then exit 1; fi
+          tar xzf /release/argosbx-hy2-*.tar.gz
+          cd argosbx-hy2
+          # Containers lack systemd. Run only the package provisioning section.
+          sed -n '/^apt_install()/,/^ensure_packages$/p' install.sh > /tmp/packages
+          umask 077
+          source /tmp/packages
+          for tool in useradd groupadd usermod python3 curl openssl nft ss sysctl flock tc ip modprobe qrencode; do
+            command -v "$tool"
+          done
+          apt_install() { exit 1; }
+          ensure_packages
+          python3 -I -B entry.py --help
+          CHECK
   verify:
     timeout-minutes: 30
     runs-on: ubuntu-24.04
@@ -32,7 +68,7 @@ jobs:
           python3 tools/validate_engines.py --sing-box .research/bin/sing-box --caddy .research/bin/caddy --mihomo .research/bin/mihomo --lego .research/bin/lego
       - name: Local HTTPS and both proxy handshakes
         run: |
-          python3 tools/runtime_smoke.py --sing-box .research/bin/sing-box --caddy .research/bin/caddy
+          python3 tools/runtime_smoke.py --sing-box .research/bin/sing-box --caddy .research/bin/caddy --legacy
           python3 tools/runtime_smoke.py --sing-box .research/bin/sing-box --caddy .research/bin/caddy --obfs salamander --mihomo .research/bin/mihomo
       - name: Release package and checksums
         run: |

@@ -120,7 +120,7 @@ def dns_fixture(server, root, ca):
     return fixture, queries
 
 
-def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=False):
+def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=False, legacy=False):
     processes = []
     with tempfile.TemporaryDirectory(prefix="ahy2-runtime-") as tmp:
         root = Path(tmp)
@@ -129,6 +129,8 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
         pair = subprocess.run([sb, "generate", "reality-keypair"], check=True, capture_output=True, text=True).stdout
         node = model.new_node("node.example.com", re.search(r"PrivateKey:\s*(\S+)", pair)[1],
                               re.search(r"PublicKey:\s*(\S+)", pair)[1])
+        if not legacy:
+            node["local_reality"] = True
         if dual:
             if Path("/proc/1/ns/net").stat().st_ino == Path("/proc/self/ns/net").stat().st_ino:
                 raise RuntimeError("dual-stack smoke test requires a private network namespace")
@@ -151,6 +153,8 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
         web = model.caddy_config(node, root.as_posix(), [{"pattern": "Verified-Mihomo/test*", "format": "clash"}])
         web = web.replace("https://node.example.com:8443 {", f"https://node.example.com:{tcp_port} {{\n  bind 127.0.0.1")
         web = web.replace("/var/lib/argosbx-hy2/public", (root / "public").as_posix())
+        private_port = free_port()
+        web = web.replace(f"https://node.example.com:{model.DNS_PORT} ", f"https://node.example.com:{private_port} ")
         if mihomo:
             probe_port = free_port()
             web += f"\nhttp://127.0.0.1:{probe_port} {{\n  bind 127.0.0.1\n  respond /generate_204 204\n}}\n"
@@ -160,21 +164,25 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
         server["inbounds"][1]["listen_port"] = udp_port
         for inbound in server["inbounds"][:2]:
             inbound["listen"] = "::" if dual else "127.0.0.1"
-        dns_port = free_port()
-        server["inbounds"][2]["listen_port"] = dns_port
-        server["dns"]["servers"][2]["server_port"] = dns_port
-        server["inbounds"][0]["tls"]["reality"]["handshake"].update(
-            server="127.0.0.1" if external else "handshake-fallback.test", server_port=tcp_port)
+        handshake = server["inbounds"][0]["tls"]["reality"]["handshake"]
+        if legacy:
+            server["inbounds"][2]["listen_port"] = private_port
+            server["dns"]["servers"][2]["server_port"] = private_port
+            handshake.update(server="127.0.0.1" if external else "handshake-fallback.test", server_port=tcp_port)
+        else:
+            assert handshake == {"server": "127.0.0.1", "server_port": model.DNS_PORT}
+            handshake["server_port"] = private_port
+        after_resolve = 2 if legacy else 1
         server["inbounds"][1]["masquerade"]["directory"] = (root / "public").as_posix()
         # TEST FIXTURE ONLY: permit the local Caddy port to prove data transfer
         # without depending on an external network. Production has no such rule.
-        server["route"]["rules"].insert(2, {"ip_cidr": ["127.0.0.1/32"], "port": tcp_port,
+        server["route"]["rules"].insert(after_resolve, {"ip_cidr": ["127.0.0.1/32"], "port": tcp_port,
                                            "action": "route", "outbound": "direct"})
         if mihomo:
-            server["route"]["rules"].insert(2, {"ip_cidr": ["127.0.0.1/32"],
+            server["route"]["rules"].insert(after_resolve, {"ip_cidr": ["127.0.0.1/32"],
                                                "port": [probe_port, server["inbounds"][0]["listen_port"]],
                                                "action": "route", "outbound": "direct"})
-        server['route']['rules'].insert(2, {'ip_cidr': ['127.0.0.1/32'], 'port': echo_port,
+        server['route']['rules'].insert(after_resolve, {'ip_cidr': ['127.0.0.1/32'], 'port': echo_port,
                                            'action': 'route', 'outbound': 'direct'})
         vless_client = model.client_config(node)
         vless_client["inbounds"][0]["listen_port"] = vless_port
@@ -198,9 +206,9 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                             [sb, "run", "-c", str(root / "client.json")],
                             [sb, "run", "-c", str(root / "vless-client.json")]]:
                 processes.append(subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
-            def request(path, ua="Unknown/test", ctx=context, method="GET"):
-                conn = http.client.HTTPSConnection("node.example.com", tcp_port, context=ctx, timeout=5)
-                conn._create_connection = lambda address, timeout, source_address=None: socket.create_connection(("127.0.0.1", tcp_port), timeout)
+            def request(path, ua="Unknown/test", ctx=context, method="GET", port=tcp_port):
+                conn = http.client.HTTPSConnection("node.example.com", port, context=ctx, timeout=5)
+                conn._create_connection = lambda address, timeout, source_address=None: socket.create_connection(("127.0.0.1", port), timeout)
                 try:
                     conn.request(method, path, headers={"User-Agent": ua})
                     res = conn.getresponse()
@@ -216,6 +224,11 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                 except OSError:
                     time.sleep(0.1)
             path = "/s/" + node["token"]
+            if not legacy:
+                for port in (private_port, server["inbounds"][0]["listen_port"]):
+                    assert request("/", port=port)[0] == 200
+                    assert request(path + "?format=clash", port=port)[0] == 404
+                print("Local TLS, regular HTTPS on REALITY and subscription isolation: PASS")
             for fmt, filename in [("clash", "clash.yaml"), ("shadowrocket", "shadowrocket.txt"), ("singbox", "singbox.json")]:
                 status, headers, body = request(path + "?format=" + fmt)
                 assert status == 200 and body == (root / "exports" / filename).read_bytes(), fmt
@@ -259,9 +272,12 @@ def smoke(sb, caddy, openssl, external=False, obfs="none", mihomo=None, dual=Fal
                     assert b"200 OK" in secure.recv(4096)
             print("Real VLESS REALITY Vision local data relay: PASS")
             if not external:
-                for path in ("/primary", "/secondary"):
-                    assert any(p == path and b"handshake-fallback" in q for p, q in queries)
-                print("REALITY handshake when the primary DoH returns 503: PASS")
+                if legacy:
+                    for path in ("/primary", "/secondary"):
+                        assert any(p == path and b"handshake-fallback" in q for p, q in queries)
+                    print("REALITY handshake when the primary DoH returns 503: PASS")
+                else:
+                    assert not queries, "Local REALITY should not need DNS"
                 for host in ("primary.test", "fallback.test"):
                     with socks(local_port, host, tcp_port) as raw:
                         with context.wrap_socket(raw, server_hostname="node.example.com") as secure:
@@ -481,7 +497,8 @@ if __name__ == "__main__":
     parser.add_argument("--external", action="store_true", help="Also request example.com through HY2")
     parser.add_argument("--obfs", choices=['none','salamander'], default='none')
     parser.add_argument('--dual', action='store_true')
+    parser.add_argument('--legacy', action='store_true')
     parser.add_argument('--mihomo')
     args = parser.parse_args()
     smoke(str(Path(args.sing_box).resolve()), str(Path(args.caddy).resolve()), args.openssl, args.external,args.obfs,
-          str(Path(args.mihomo).resolve()) if args.mihomo else None, args.dual)
+          str(Path(args.mihomo).resolve()) if args.mihomo else None, args.dual, args.legacy)

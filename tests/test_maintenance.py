@@ -55,11 +55,29 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaises(manager.Error):
             manager.install(args)
         pending = manager.read_json(self.root / "pending.json")["node"]
+        self.assertTrue(pending["local_reality"])
+        manager.reality_target_check.assert_not_called()
         issue.side_effect = None
         issue.return_value = (self.root / "fullchain", self.root / "key")
         manager.install(args)
         self.assertEqual(issue.call_args.args[0], pending)
         self.assertFalse((self.root / "pending.json").exists())
+
+    def test_retry_bad_domain_before_credentials(self):
+        save(self.root / "pending.json", {"domain": "typo.example.com"})
+        args = types.SimpleNamespace(domain=self.node["domain"], email="", server_ip=None, obfs=None)
+        with patch.object(manager, "CURRENT", self.root / "absent"), patch.object(manager, "preflight"), \
+                patch.object(manager, "dns_preflight", side_effect=manager.Error("DNS")) as dns:
+            with self.assertRaisesRegex(manager.Error, "DNS"):
+                manager.install(args)
+            dns.assert_called_once_with({"domain": args.domain}, server_ip=None)
+
+    def test_private_listener_health_tracks_its_owner(self):
+        for local, owner in ((False, "sing-box"), (True, "caddy")):
+            with patch.object(manager, "local_reality", return_value=local), patch.object(manager, "probe_listener") as probe:
+                manager.check_proxy_listeners()
+                manager.check_web_listener()
+                self.assertEqual([c.args[2] for c in probe.call_args_list if c.args[-1] == model.DNS_PORT], [owner])
 
     def test_http_challenge_detects_only_port_80(self):
         for port, expected in (("8080/tcp", True), ("180", True), ("80", False), ("80/tcp", False)):

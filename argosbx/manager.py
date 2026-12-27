@@ -216,7 +216,7 @@ def preflight():
         listeners = run(["ss", "-H", "-lntup"]).stdout
         listeners = "\n".join(line for line in listeners.splitlines() if re.search(r":(?:443|8443|80)\s", line))
         if listeners:
-            raise Error("发现已有 443 监听，请使用独立 VPS 或先自行处理冲突")
+            raise Error("发现已有 80、443 或 8443 监听，请使用独立 VPS 或先自行处理冲突")
 
 
 def identities():
@@ -508,12 +508,10 @@ def validate_generation(stage, minimum_cert=86400):
     # Validate the files that will actually run, including copied update configs.
     # Only substitute current's file paths so checks read staged certificates.
     staged_server = read_json(stage / "server.json")
-    if [item.get("type") for item in staged_server.get("inbounds", [])] != ["vless", "hysteria2", "direct"]:
-        raise Error("必须同时配置 VLESS 和 Hysteria2 入站")
-    expected = model.server_config(node)
-    if (staged_server["inbounds"][2] != expected["inbounds"][2]
-            or staged_server.get("dns") != expected["dns"] or staged_server.get("route") != expected["route"]):
-        raise Error("DNS 或路由保护配置异常，请运行 argosbx repair")
+    if staged_server != model.server_config(node):
+        raise Error("协议、DNS 或路由保护配置异常，请运行 argosbx repair")
+    if not current_exports(stage, node):
+        raise Error("订阅或站点配置与节点不一致，请运行 argosbx repair")
     tls = staged_server["inbounds"][1]["tls"]
     for field, filename in [("certificate_path", "fullchain.pem"), ("key_path", "key.pem")]:
         if tls.get(field) != f"{model.ROOT}/tls/{filename}":
@@ -624,16 +622,26 @@ def guard_rules(uid, resolvers=(), he=None):
     return "\n".join(lines) + "\n"
 
 
+def local_reality():
+    if CURRENT.is_symlink():
+        return read_json(CURRENT / "node.json", {}).get("local_reality", False)
+    return (read_json(DATA / "pending.json", {}).get("node") or {}).get("local_reality", False)
+
+
 def check_dns_port():
+    """Check ownership of the private port before installing the loopback exception."""
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((model.DNS_LOOP, model.DNS_PORT))
         except OSError:
             try:
-                probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
+                if local_reality():
+                    probe_listener(SERVICES[1], "argosbx-web", "caddy", "t", model.DNS_PORT)
+                else:
+                    probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
             except Error:
-                raise Error(f"本机 DNS 转发端口 {model.DNS_LOOP}:{model.DNS_PORT} 无法使用，未覆盖其他服务") from None
+                raise Error(f"本机握手或 DNS 端口 {model.DNS_LOOP}:{model.DNS_PORT} 无法使用，未覆盖其他服务") from None
 
 
 def firewall():
@@ -731,6 +739,8 @@ def https_request(node, path, *, local=True, headers=None):
 def probe_web(stage, public=False):
     node = read_json(stage / "node.json")
     run(["systemctl", "is-active", "--quiet", "argosbx-web.service"])
+    if node.get("local_reality"):
+        probe_listener(SERVICES[1], "argosbx-web", "caddy", "t", model.DNS_PORT)
     path = "/s/" + node["token"]
     status, headers, body = https_request(node, path + "?format=clash", local=not public)
     if status != 200 or body != (stage / "exports/clash.yaml").read_bytes():
@@ -938,7 +948,7 @@ def cleanup_generations():
 
 def tune():
     result = network.enable(ETC, run, save, atomic)
-    print("已检查网络参数。详细信息可在 aaa 的更多管理中查看。")
+    print("TCP 拥塞控制：" + result["tcp_summary"])
     if result["congestion"] != "bbr":
         print("当前内核未启用 BBR，继续使用现有 TCP 拥塞控制。", file=sys.stderr)
     if not result["udp_buffers_ok"]:
@@ -1034,19 +1044,25 @@ def install(args):
     pending = read_json(DATA / "pending.json")
     if pending and ("domain" not in pending or (pending.get("node") and pending["node"].get("schema") != 2)):
         raise Error("发现旧版未完成安装；请人工检查项目备份后再部署新版本")
-    domain = pending["domain"] if pending else model.domain_name(args.domain or input("请输入已解析到本机的域名：").strip())
+    if pending and pending.get("node"):
+        domain = pending["domain"]
+        if args.domain and model.domain_name(args.domain) != domain:
+            raise Error("上次安装已生成节点，请使用相同域名重试")
+    else:
+        domain = model.domain_name(args.domain or input("请输入已解析到本机的域名：").strip())
     email = args.email or ""
     if email and (not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email) or email.startswith("-")):
         raise Error("无效邮箱")
     node = pending.get("node") if pending else None
     if node and args.obfs is not None and args.obfs != node.get("obfs", "none"):
         raise Error("未完成安装已记录混淆模式，请使用相同安装参数重试")
-    if not pending:
-        save(DATA / "pending.json", {"domain": domain})
-    apt_policy()
     print("正在检查域名和网络…")
     address = dns_preflight({"domain": domain}, server_ip=args.server_ip)
-    reality_target_check()
+    if not node:
+        save(DATA / "pending.json", {"domain": domain})
+    apt_policy()
+    if node and not node.get("local_reality"):
+        reality_target_check()
     identities()
     ingress(args.firewall_external)
     stage = generation()
@@ -1063,10 +1079,14 @@ def install(args):
     save(stage / "versions.json", versions)
     if node is None:
         node = model.new_node(domain, *reality_keypair(stage / "bin/sing-box"))
+        node["local_reality"] = True
         if isinstance(address, str):
             node["endpoint_ip"] = model.endpoint_ipv4(address)
         if args.obfs == "salamander":
             node.update(obfs="salamander", obfs_password=secrets.token_urlsafe(32))
+        save(DATA / "pending.json", {"domain": domain, "node": node})
+    elif isinstance(address, str) and address != node.get("endpoint_ip"):
+        node["endpoint_ip"] = model.endpoint_ipv4(address)
         save(DATA / "pending.json", {"domain": domain, "node": node})
     print("正在申请证书并验证连接…")
     cert, key = obtain_certificate(node, stage / "bin/lego", email, "http", args.firewall_external)
@@ -1389,11 +1409,14 @@ def local_public_ip():
 def check_proxy_listeners():
     probe_vless()
     probe_hy2()
-    probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
+    if not local_reality():
+        probe_listener(SERVICES[0], "argosbx-hy2", "sing-box", "t", model.DNS_PORT)
 
 
 def check_web_listener():
     probe_listener(SERVICES[1], "argosbx-web", "caddy", "t", 8443)
+    if local_reality():
+        probe_listener(SERVICES[1], "argosbx-web", "caddy", "t", model.DNS_PORT)
 
 
 def check_runtime_certificate(stage):

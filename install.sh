@@ -25,6 +25,7 @@ runtime=/run/argosbx-hy2
 }
 install -d -m 700 "$runtime"
 [[ ! -L "$runtime/installer.lock" ]] || { printf '%s\n' '安装器锁不能是符号链接。' >&2; exit 1; }
+command -v flock >/dev/null || { printf '%s\n' '系统缺少 Debian 基础包 util-linux，请先修复系统。' >&2; exit 1; }
 exec 8>"$runtime/installer.lock"
 flock -n 8 || { printf '%s\n' '另一个安装器正在执行。' >&2; exit 1; }
 base=/opt/argosbx-hy2
@@ -49,19 +50,36 @@ if [[ -e /usr/local/bin/aaa && ! -f "$base/.argosbx-owned" ]]; then
   printf '%s\n' '已有未知 aaa 命令，拒绝覆盖。' >&2
   exit 1
 fi
-printf '%s\n' '安装 Debian 签名源中的必要工具；不会关闭现有防火墙。'
-export DEBIAN_FRONTEND=noninteractive
-need_packages=false
-[[ -f "$base/.argosbx-owned" ]] || need_packages=true
-for tool in python3 curl openssl nft ss sysctl flock tc ip modprobe qrencode; do
-  command -v "$tool" >/dev/null || need_packages=true
-done
-if [[ "$need_packages" == true ]]; then
-  apt-get update -qq
-  apt-get install -y --no-install-recommends python3 ca-certificates curl openssl nftables iproute2 procps util-linux kmod qrencode
-else
-  printf '%s\n' '复用已安装依赖，直接进入项目安装或管理。'
-fi
+# Debian package hooks should not inherit the private credential umask.
+apt_install() (
+  umask 022
+  export DEBIAN_FRONTEND=noninteractive
+  local opts=(-o Acquire::Retries=3 -o DPkg::Lock::Timeout=120)
+  # apt-daily can hold the lists lock directly after first boot.
+  for delay in 2 5 10 15 20 30 0; do
+    if apt-get "${opts[@]}" update -qq; then
+      apt-get "${opts[@]}" install -y --no-install-recommends "$@"
+      return
+    fi
+    if ((delay == 0)); then
+      printf '%s\n' '无法刷新 Debian 软件源，请检查网络和软件源后重试。' >&2
+      return 1
+    fi
+    sleep "$delay"
+  done
+)
+ensure_packages() {
+  local tool missing=false
+  for tool in python3 curl openssl nft ss sysctl flock tc ip modprobe qrencode useradd groupadd usermod; do
+    command -v "$tool" >/dev/null || missing=true
+  done
+  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || missing=true
+  if [[ "$missing" == true ]] || ! python3 -I -B -c 'import ssl, http.client, ipaddress, tarfile, ctypes' 2>/dev/null; then
+    printf '%s\n' '正在从 Debian 软件源补齐安装工具…'
+    apt_install python3 ca-certificates curl openssl nftables iproute2 procps util-linux kmod qrencode passwd
+  fi
+}
+ensure_packages
 ensure_time_sync() {
   if [[ $(timedatectl show -p NTPSynchronized --value) == yes ]]; then
     return
@@ -75,7 +93,7 @@ ensure_time_sync() {
       fi
     done
     if [[ "$provider_found" == false ]]; then
-      apt-get install -y --no-install-recommends systemd-timesyncd
+      apt_install systemd-timesyncd
     fi
   fi
   # timedated may have cached an empty NTP unit list before apt installed a
@@ -90,7 +108,7 @@ ensure_time_sync() {
       return 1
     }
   fi
-  for ((attempt=0; attempt<30; attempt++)); do
+  for ((attempt=0; attempt<60; attempt++)); do
     [[ $(timedatectl show -p NTPSynchronized --value) == yes ]] && break
     sleep 1
   done
@@ -100,6 +118,7 @@ ensure_time_sync() {
   }
 }
 ensure_time_sync
+if [[ ! -d /usr/local/bin ]]; then install -d -m 755 /usr/local/bin; fi
 install -d -m 755 "$base" /etc/argosbx-hy2
 install -d -m 711 /var/lib/argosbx-hy2
 touch "$base/.argosbx-owned" /etc/argosbx-hy2/.argosbx-owned /var/lib/argosbx-hy2/.argosbx-owned

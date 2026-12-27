@@ -77,16 +77,27 @@ def replace(run, device, queue, kind, options=()):
     run(["tc", "qdisc", "replace", "dev", device, *position(queue), kind, *options])
 
 
+def tcp_summary(default, version_file=Path("/sys/module/tcp_bbr/version")):
+    """Report kernel evidence only. Both upstream and Google's v3 use 'bbr'."""
+    if default != "bbr":
+        return default
+    try:
+        version = version_file.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        version = ""
+    return "BBRv3" if version == "3" else "BBR（版本未确认）"
+
+
 def check(run):
     congestion = run(["sysctl", "-n", KEY]).stdout.strip()
     devices = {}
+    summary = {"congestion": congestion, "tcp_summary": tcp_summary(congestion), "qdisc": devices}
     try:
         for device in interfaces(run):
             devices[device] = [q["kind"] for q in queues(run, device)]
     except ValueError as exc:
-        return {"congestion": congestion, "qdisc": devices, "fq": False, "note": str(exc)}
-    return {"congestion": congestion, "qdisc": devices,
-            "fq": bool(devices) and all(all(k == "fq" for k in kinds) for kinds in devices.values())}
+        return {**summary, "fq": False, "note": str(exc)}
+    return {**summary, "fq": bool(devices) and all(all(k == "fq" for k in kinds) for kinds in devices.values())}
 
 
 def buffer_value(run, key):

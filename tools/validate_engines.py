@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import shutil
+from unittest.mock import patch
 import sys
 import tempfile
 import re
@@ -23,6 +25,7 @@ def validate(sb, caddy, openssl="openssl", mihomo=None, lego=None):
         keys = subprocess.run([sb, "generate", "reality-keypair"], check=True, capture_output=True, text=True).stdout
         node = model.new_node("node.example.com", re.search(r"PrivateKey:\s*(\S+)", keys)[1],
                               re.search(r"PublicKey:\s*(\S+)", keys)[1])
+        node["local_reality"] = True
         (root / "server.json").write_text(json.dumps(model.server_config(node, root.as_posix())), encoding="utf-8")
         (root / "client.json").write_text(json.dumps(model.client_config(node)), encoding="utf-8")
         for label, ua in [("default", []), ("recorded-ua", [{"pattern": "Mihomo/test*", "format": "clash"},
@@ -49,6 +52,25 @@ def validate(sb, caddy, openssl="openssl", mihomo=None, lego=None):
             for option in (arg for arg in command[3:] if isinstance(arg, str) and arg.startswith("--")):
                 assert option in helptext, option
             print("Official lego invocation/renewal options: PASS")
+            if sys.platform == "linux":
+                # Exercise the real deployment gate with the pinned binaries.
+                # Only public PKI trust is unavailable for this self-signed fixture.
+                deps = json.loads((manager.APP / "dependencies.lock.json").read_text())["dependencies"]
+                (root / "bin").mkdir()
+                (root / "exports").mkdir()
+                for name, source in (("sing-box", sb), ("caddy", caddy), ("lego", lego)):
+                    shutil.copy(source, root / "bin" / name)
+                (root / "versions.json").write_text(json.dumps({k: v["version"] for k, v in deps.items()}))
+                for local in (False, True):
+                    node["local_reality"] = local
+                    (root / "node.json").write_text(json.dumps(node))
+                    (root / "server.json").write_text(json.dumps(model.server_config(node)))
+                    (root / "Caddyfile").write_text(model.caddy_config(node))
+                    for filename, content in model.exports(node).items():
+                        (root / "exports" / filename).write_text(content)
+                    with patch.object(manager, "certificate_check"):
+                        manager.validate_generation(root)
+                print("Deployment checks for existing and new nodes: PASS")
         print("Official sing-box dual-inbound/client and Caddy configs: PASS")
 
 

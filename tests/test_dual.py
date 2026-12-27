@@ -20,6 +20,35 @@ class DualTests(unittest.TestCase):
     def setUp(self):
         self.node = model.new_node("node.example.com", PRIVATE, PUBLIC)
 
+    def test_local_reality_uses_one_name_and_isolated_site(self):
+        node = dict(self.node, local_reality=True)
+        domain = node["domain"]
+        server = model.server_config(node)
+        self.assertEqual(len(server["inbounds"]), 2)
+        tls = server["inbounds"][0]["tls"]
+        self.assertEqual(tls["server_name"], domain)
+        self.assertEqual(tls["reality"]["handshake"], {"server": "127.0.0.1", "server_port": model.DNS_PORT})
+        self.assertEqual([s["type"] for s in server["dns"]["servers"]], ["https", "https"])
+        self.assertEqual(server["route"]["rules"][0]["action"], "resolve")
+        self.assertIn(f"servername: {domain}", model.clash_config(node))
+        self.assertEqual(parse_qs(urlsplit(model.vless_uri(node)).query)["sni"], [domain])
+        self.assertEqual(model.client_config(node)["outbounds"][0]["tls"]["server_name"], domain)
+        site, sub = model.caddy_config(node).split(f"https://{domain}:8443")
+        self.assertIn("bind 127.0.0.1", site)
+        self.assertNotIn("exports", site)
+        self.assertNotIn(node["token"], site)
+        self.assertIn(node["token"], sub)
+        with self.assertRaises(ValueError):
+            model.server_config(dict(node, local_reality="false"))
+
+    def test_bbr_requires_explicit_kernel_evidence(self):
+        version = MagicMock()
+        version.read_text.side_effect = [FileNotFoundError(), "3.1-test", "3\n"]
+        self.assertNotIn("v3", network.tcp_summary("bbr", version))
+        self.assertNotIn("v3", network.tcp_summary("bbr", version))
+        self.assertEqual(network.tcp_summary("bbr", version), "BBRv3")
+        self.assertEqual(network.tcp_summary("cubic", version), "cubic")
+
     def test_subscription_contains_both_real_nodes(self):
         node = self.node
         server = model.server_config(node)

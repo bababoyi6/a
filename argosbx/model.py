@@ -15,6 +15,8 @@ HY2_RATE = "Hysteria2 Rate"
 HYSTERIA2 = "Hysteria2"
 AUTO = "自动选择"
 DNS_LOOP = "127.0.0.1"
+# Exactly one loopback listener per installation. On earlier deployments
+# sing-box uses the port for DNS. On new ones Caddy provides local TLS.
 DNS_PORT = 17642
 # Explicitly includes multicast, CGNAT, documentation, mapped IPv4 and metadata.
 BLOCKED = [
@@ -78,6 +80,8 @@ def validate_node(node):
         raise ValueError("REALITY 密钥无效")
     if not re.fullmatch(r"[0-9a-f]{16}", node.get("short_id", "")):
         raise ValueError("REALITY short_id 无效")
+    if type(node.get("local_reality", False)) is not bool:
+        raise ValueError("无效的 REALITY 握手模式")
     mode = node.get("obfs", "none")
     if mode not in ("none", "salamander"):
         raise ValueError("仅支持标准 HTTP/3 或 Salamander 模式")
@@ -113,10 +117,15 @@ def subscription(node):
     return f'https://{node["domain"]}:8443/s/{node["token"]}'
 
 
+def reality_name(node):
+    # Existing subscriptions must keep their original SNI across upgrades.
+    return node["domain"] if node.get("local_reality") else "addons.mozilla.org"
+
+
 def vless_uri(node):
     validate_node(node)
     return (f'vless://{node["uuid"]}@{node.get("endpoint_ip", node["domain"])}:443?encryption=none&security=reality'
-            f'&sni=addons.mozilla.org&fp=chrome&pbk={node["reality_public"]}'
+            f'&sni={reality_name(node)}&fp=chrome&pbk={node["reality_public"]}'
             f'&sid={node["short_id"]}&flow=xtls-rprx-vision&type=tcp&packetEncoding=xudp'
             f'#{VLESS}')
 
@@ -147,21 +156,28 @@ def server_config(node, root=ROOT):
     rate = node.get("vless_udp_rate")
     bandwidth = ({"up_mbps": rate["down_mbps"], "down_mbps": rate["up_mbps"]} if rate
                  else {"ignore_client_bandwidth": True})
-    # sing-box 1.14 binds dialer lookups to a single transport. Feed only the
-    # handshake lookup back through the DNS rules so both DoH servers apply.
     dns = encrypted_dns()
-    dns["servers"].append({"type": "tcp", "tag": "handshake-dns", "server": DNS_LOOP, "server_port": DNS_PORT})
+    extra_inbounds, extra_rules = [], []
+    if node.get("local_reality"):
+        handshake = {"server": DNS_LOOP, "server_port": DNS_PORT}
+    else:
+        # sing-box 1.14 binds dialer lookups to a single transport. Feed the
+        # legacy handshake lookup back through both encrypted resolvers.
+        dns["servers"].append({"type": "tcp", "tag": "handshake-dns", "server": DNS_LOOP, "server_port": DNS_PORT})
+        handshake = {"server": reality_name(node), "server_port": 443,
+                     "domain_resolver": {"server": "handshake-dns", "strategy": "prefer_ipv6"}}
+        extra_inbounds.append({"type": "direct", "tag": "handshake-in", "listen": DNS_LOOP,
+                               "listen_port": DNS_PORT, "network": "tcp"})
+        extra_rules.append({"inbound": ["handshake-in"], "action": "hijack-dns"})
     return {
         "log": {"level": "error", "timestamp": True},
         "dns": dns,
         "inbounds": [{"type": "vless", "tag": "vless-in", "listen": listen, "listen_port": 443,
                       "tcp_fast_open": True,
                       "users": [{"name": "personal", "uuid": node["uuid"], "flow": "xtls-rprx-vision"}],
-                      "tls": {"enabled": True, "server_name": "addons.mozilla.org",
+                      "tls": {"enabled": True, "server_name": reality_name(node),
                               "reality": {"enabled": True,
-                                          "handshake": {"server": "addons.mozilla.org", "server_port": 443,
-                                                        "domain_resolver": {"server": "handshake-dns",
-                                                                            "strategy": "prefer_ipv6"}},
+                                          "handshake": handshake,
                                           "private_key": node["reality_private"],
                                           "short_id": [node["short_id"]]}}},
                      {"type": "hysteria2", "tag": "hy2-in", "listen": listen,
@@ -171,11 +187,10 @@ def server_config(node, root=ROOT):
                               "certificate_path": f"{root}/tls/fullchain.pem",
                               "key_path": f"{root}/tls/key.pem"},
                       "masquerade": {"type": "file", "directory": "/var/lib/argosbx-hy2/public"}},
-                     {"type": "direct", "tag": "handshake-in", "listen": DNS_LOOP,
-                      "listen_port": DNS_PORT, "network": "tcp"}],
+                     *extra_inbounds],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "route": {"default_domain_resolver": {"server": "primary", "strategy": "prefer_ipv6"},
-                  "rules": [{"inbound": ["handshake-in"], "action": "hijack-dns"},
+                  "rules": [*extra_rules,
                             {"action": "resolve", "strategy": "prefer_ipv6"},
                             {"ip_is_private": True, "action": "reject"},
                             {"ip_cidr": BLOCKED, "action": "reject"}], "final": "direct"},
@@ -185,7 +200,7 @@ def server_config(node, root=ROOT):
 def vless_outbound(node, endpoint, tag):
     return {"type": "vless", "tag": tag, "server": endpoint, "server_port": 443,
             "uuid": node["uuid"], "flow": "xtls-rprx-vision", "packet_encoding": "xudp",
-            "tls": {"enabled": True, "server_name": "addons.mozilla.org",
+            "tls": {"enabled": True, "server_name": reality_name(node),
                     "utls": {"enabled": True, "fingerprint": "chrome"},
                     "reality": {"enabled": True, "public_key": node["reality_public"], "short_id": node["short_id"]}}}
 
@@ -229,7 +244,7 @@ def clash_config(node):
 {options}    udp: true
     packet-encoding: xudp
     tls: true
-    servername: addons.mozilla.org
+    servername: {reality_name(node)}
     client-fingerprint: chrome
     reality-opts:
       public-key: {q(node["reality_public"])}
@@ -391,6 +406,17 @@ def caddy_config(node, root=ROOT, ua_rules=None):
                 rewrite * /{filename}
                 file_server
             }}''')
+    # Separate listener, never route unauthenticated 443 requests to exports.
+    local_site = ""
+    if node.get("local_reality"):
+        local_site = f"""https://{node["domain"]}:{DNS_PORT} {{
+    bind {DNS_LOOP}
+    tls {root}/tls/fullchain.pem {root}/tls/key.pem
+    header -Server
+    root * /var/lib/argosbx-hy2/public
+    file_server
+}}
+"""
     return f'''{{
     admin off
     persist_config off
@@ -406,7 +432,7 @@ def caddy_config(node, root=ROOT, ua_rules=None):
         }}
     }}
 }}
-https://{node["domain"]}:8443 {{
+{local_site}https://{node["domain"]}:8443 {{
     bind 0.0.0.0
     tls {root}/tls/fullchain.pem {root}/tls/key.pem
     header {{
